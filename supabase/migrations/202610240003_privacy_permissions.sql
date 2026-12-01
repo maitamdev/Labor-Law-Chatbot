@@ -7,11 +7,13 @@ create table if not exists public.admin_capabilities (
 );
 alter table public.admin_capabilities enable row level security;
 revoke all on public.admin_capabilities from public,anon,authenticated;
--- The project owner requested this verified account as the primary admin.
--- No account is created or promoted by this migration.
+-- Bootstrap primary admin capability from runtime configuration setting when provided.
+-- Safe no-op when app.bootstrap_admin_email is unset or empty; zero hardcoded PII.
 insert into public.admin_capabilities(admin_id,manage_administrators)
 select id,true from public.profiles
-where lower(email)='maitamit062005@gmail.com' and role='admin'
+where nullif(lower(trim(coalesce(current_setting('app.bootstrap_admin_email', true), ''))), '') is not null
+  and lower(email)=lower(trim(current_setting('app.bootstrap_admin_email', true)))
+  and role='admin'
   and status='active' and email_verified
 on conflict(admin_id) do update set manage_administrators=true;
 

@@ -8,6 +8,7 @@ and enforces clarification BEFORE retrieval when material legal premises are mis
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -42,7 +43,7 @@ class MaterialPremiseGate:
         q_lower = issue.raw_query.lower()
 
         # Anti-Interruption Guardrail: Scenarios & complex consultations must NEVER be interrupted.
-        from rag.query_processor import is_scenario_or_legal_consultation
+        from rag.query_processor import is_scenario_or_legal_consultation, notice_concerns_termination
         if is_scenario_or_legal_consultation(issue.raw_query):
             forbidden_provisions = []
             is_explicit_severance = any(k in q_lower for k in ["trợ cấp thôi việc", "tiền thôi việc"])
@@ -93,12 +94,9 @@ class MaterialPremiseGate:
                     category="RELATIONSHIP_AMBIGUITY_INTERNSHIP",
                     missing_facts=["internship_program_type", "work_subordination", "wage_agreement"],
                     clarification_question=(
-                        "Để xác định chính xác quy định về quyền lợi và tiền lương/phụ cấp thực tập, "
-                        "mình cần biết thêm thông tin về trường hợp của bạn:\n"
-                        "1. Bạn thực tập theo chương trình của nhà trường (có giấy giới thiệu/thỏa thuận với trường) "
-                        "hay do công ty trực tiếp tuyển dụng?\n"
-                        "2. Trong thời gian này, bạn có phải làm việc cố định theo ca/giờ, chấm công và thực hiện công việc "
-                        "như một nhân viên bình thường không?"
+                        "1. Bạn thực tập theo chương trình của nhà trường hay do công ty trực tiếp tuyển dụng?\n\n"
+                        "2. Hai bên có thỏa thuận trả công cho công việc bạn làm không? "
+                        "Công ty có phân công, quản lý và giám sát việc bạn làm như với nhân viên không?"
                     ),
                     clarification_options=[
                         "Thực tập theo trường (có giấy giới thiệu)",
@@ -130,10 +128,7 @@ class MaterialPremiseGate:
                     category="RELATIONSHIP_AMBIGUITY_COLLABORATOR",
                     missing_facts=["actual_subordination_evidence", "agreement_type"],
                     clarification_question=(
-                        "Theo quy định tại Điều 13 Bộ luật Lao động, nếu bạn làm việc có sự quản lý, "
-                        "điều hành, giám sát, chấm công và trả công định kỳ thì được coi là quan hệ lao động thực tế. "
-                        "Bạn vui lòng cho biết: Công ty có quy định giờ giấc làm việc cố định và quản lý trực tiếp bạn không, "
-                        "hay bạn chỉ giao nộp kết quả công việc/sản phẩm?"
+                        "Công ty trực tiếp quản lý giờ giấc, giao việc và trả công định kỳ cho bạn, hay bạn chỉ giao nộp sản phẩm theo hợp đồng cộng tác viên?"
                     ),
                     clarification_options=[
                         "Có chấm công, làm việc cố định theo giờ",
@@ -161,12 +156,8 @@ class MaterialPremiseGate:
                     category="INFORMAL_ARRANGEMENT_AMBIGUITY",
                     missing_facts=["agreement_type", "job_qualification_level", "work_subordination"],
                     clarification_question=(
-                        "Pháp luật lao động không có chế định 'làm quen việc' hay 'đi làm ké', "
-                        "mà chỉ điều chỉnh các quan hệ: Hợp đồng lao động, Thử việc (có trả lương tối thiểu 85%), "
-                        "hoặc Tập nghề/học nghề (tối đa 3 tháng và phải trả lương nếu trực tiếp làm việc). "
-                        "Để bảo vệ quyền lợi của bạn, bạn vui lòng cho biết:\n"
-                        "1. Bạn và công ty có thỏa thuận đây là thử việc, học việc hay làm việc thực tế không?\n"
-                        "2. Bạn có người quản lý trực tiếp giao việc, theo dõi giờ giấc làm việc hay không?"
+                        "Bạn và công ty đã thỏa thuận thử việc, học nghề, tập nghề hay bắt đầu làm việc chính thức? "
+                        "Trong thời gian đó, ai giao việc và quản lý giờ giấc của bạn?"
                     ),
                     clarification_options=[
                         "Thực chất là thử việc trước khi ký HĐ",
@@ -233,10 +224,7 @@ class MaterialPremiseGate:
                     category="CONTRACT_TYPE_AMBIGUITY",
                     missing_facts=["contract_duration_type", "agreed_term"],
                     clarification_question=(
-                        "Bộ luật Lao động 2019 hiện hành đã bỏ loại 'hợp đồng mùa vụ/thời vụ', "
-                        "chỉ còn 02 loại: Hợp đồng xác định thời hạn (tối đa 36 tháng) và Không xác định thời hạn. "
-                        "Để xác định công việc thời vụ của bạn thuộc loại hợp đồng nào, bạn vui lòng cho biết "
-                        "thời gian công việc mà hai bên đã thỏa thuận:"
+                        "Hợp đồng ghi ngày kết thúc nào, hay hai bên thỏa thuận làm việc không xác định thời hạn?"
                     ),
                     clarification_options=[
                         "Thỏa thuận công việc ngắn hạn dưới 12 tháng",
@@ -264,11 +252,8 @@ class MaterialPremiseGate:
                     category="APPRENTICESHIP_TRAINING_AMBIGUITY",
                     missing_facts=["training_contract", "work_performance"],
                     clarification_question=(
-                        "Theo Điều 61 Bộ luật Lao động, thời hạn tập nghề tối đa không quá 03 tháng và "
-                        "nếu người tập nghề trực tiếp tham gia lao động thì phải được trả lương theo thỏa thuận. "
-                        "Để xác định việc công ty không trả lương cho bạn có vi phạm hay không, bạn vui lòng cho biết:\n"
-                        "1. Trong thời gian học việc, bạn chỉ học lý thuyết/thực hành hay trực tiếp làm ra sản phẩm/doanh thu cho công ty?\n"
-                        "2. Hai bên có ký kết hợp đồng đào tạo nghề/tập nghề bằng văn bản không?"
+                        "Bạn chỉ quan sát, thực hành nghề hay trực tiếp làm sản phẩm cho công ty? "
+                        "Hai bên có ký hợp đồng đào tạo hoặc thỏa thuận trả lương không?"
                     ),
                     clarification_options=[
                         "Trực tiếp làm việc, tạo ra sản phẩm/doanh thu cho công ty",
@@ -283,8 +268,10 @@ class MaterialPremiseGate:
         # -------------------------------------------------------------
         # CATEGORY 7: Probation Duration & Transition (Ambiguous Qualification)
         # -------------------------------------------------------------
+        from rag.probation_facts import is_contract_under_one_month
+
         is_sanction_query = (issue.intent == "SANCTION" or any(k in q_lower for k in ["bị phạt", "xử phạt", "phạt bao nhiêu", "nghị định 12"]))
-        is_under_1_month = any(k in q_lower for k in ["dưới 01 tháng", "dưới 1 tháng"])
+        is_under_1_month = is_contract_under_one_month(issue.raw_query)
         is_probation = (
             issue.topic == "probation"
             or issue.relationship_type == "PROBATION"
@@ -299,6 +286,7 @@ class MaterialPremiseGate:
             and not is_under_1_month
             and (
                 any(k in q_lower for k in ["mấy tháng", "bao lâu", "bao nhiêu ngày", "đúng không", "đúng luật không"])
+                or bool(re.search(r"\bthử việc\s+(?:trong\s+)?\d+\s+ngày\b", q_lower))
                 or any(k in q_lower for k in ["3 tháng", "2 tháng", "1 tháng", "quá thời gian"])
                 or bool(facts.get("probation_clarified"))
                 or any(k in q_lower for k in ["thực ra là thử việc", "công ty bảo thử việc", "thử việc trước khi ký", "thử việc 3 tháng"])
@@ -321,8 +309,7 @@ class MaterialPremiseGate:
                     category="PROBATION_DURATION_QUALIFICATION_MISSING",
                     missing_facts=["job_qualification_level"],
                     clarification_question=(
-                        "Để xác định thời gian thử việc tối đa và tính hợp pháp của tiền lương thử việc theo Điều 25, 26 BLLĐ, "
-                        "bạn vui lòng cho biết vị trí công việc của bạn yêu cầu trình độ chuyên môn ở mức nào:"
+                        "Công việc bạn đang thử yêu cầu trình độ hoặc chức danh nào?"
                     ),
                     clarification_options=[
                         "Người quản lý doanh nghiệp",
@@ -350,6 +337,7 @@ class MaterialPremiseGate:
 
         is_termination_notice_query = (
             is_notice_duration_inquiry
+            and notice_concerns_termination(issue.raw_query)
             and not is_no_notice_exception
             and not is_compensation_query
         )
@@ -357,14 +345,20 @@ class MaterialPremiseGate:
             has_term = (
                 any(k in issue.qualifiers for k in [
                     "contract_indefinite", "contract_definite_12_36_months",
-                    "contract_under_12_months", "special_occupation_notice"
+                    "contract_under_12_months", "special_occupation_notice",
+                    "domestic_worker",
                 ])
                 or bool(facts.get("contract_term"))
                 or bool(facts.get("special_occupation"))
                 or any(k in q_lower for k in [
                     "không xác định", "vô thời hạn", "12 tháng", "24 tháng", "36 tháng",
-                    "dưới 12 tháng", "1 năm", "2 năm", "3 năm", "thử việc"
+                    "dưới 12 tháng", "1 năm", "2 năm", "3 năm", "thử việc",
+                    "giúp việc gia đình", "người giúp việc",
                 ])
+                or bool(re.search(
+                    r"(?:hợp\s+đồng|hđlđ|hđ|thời\s+hạn|ký|loại)(?:\s+\w+){0,5}?\s+\d+\s*(?:tháng|năm|ngày)\b",
+                    q_lower,
+                ))
             )
             if not has_term:
                 return PremiseGateResult(
@@ -373,8 +367,7 @@ class MaterialPremiseGate:
                     category="RESIGNATION_NOTICE_TERM_MISSING",
                     missing_facts=["contract_duration_type", "terminating_party"],
                     clarification_question=(
-                        "Thời hạn báo trước khi chấm dứt hợp đồng lao động phụ thuộc vào loại hợp đồng của bạn "
-                        "(Điều 35, 36 BLLĐ). Bạn vui lòng cho biết loại hợp đồng lao động đang áp dụng:"
+                        "Ai chủ động chấm dứt hợp đồng? Hợp đồng của bạn là loại không xác định thời hạn hay có thời hạn? Nếu có, thời hạn là bao lâu?"
                     ),
                     clarification_options=[
                         "Hợp đồng không xác định thời hạn (báo trước ít nhất 45 ngày)",
@@ -394,7 +387,8 @@ class MaterialPremiseGate:
             "nghỉ ngang", "nghi ngang", "nghỉ việc không báo trước", "nghỉ không báo trước"
         ])
         has_exception_ground = any(k in q_lower for k in [
-            "không được trả lương", "không trả đủ lương", "không trả lương", "chậm lương", "nợ lương",
+            "không được trả lương", "không trả đủ lương", "không trả lương", "chậm lương", "chậm trả lương",
+            "trả lương chậm", "trả lương trễ", "trả lương muộn", "nợ lương",
             "ngược đãi", "đánh đập", "nhục mạ", "quấy rối", "mang thai", "ốm đau", "đủ tuổi", "lý do"
         ]) or bool(facts.get("resignation_ground"))
         if is_quit_no_notice and not has_exception_ground:
@@ -404,10 +398,7 @@ class MaterialPremiseGate:
                 category="RESIGNATION_WITHOUT_NOTICE_GROUNDS_MISSING",
                 missing_facts=["resignation_ground"],
                 clarification_question=(
-                    "Theo Bộ luật Lao động, người lao động chỉ được nghỉ việc không báo trước khi thuộc một trong các trường hợp "
-                    "đặc biệt quy định tại Khoản 2 Điều 35 (như bị chậm trả lương, bị ngược đãi, quấy rối tình dục, lao động nữ mang thai...). "
-                    "Nếu không thuộc các trường hợp này, việc nghỉ ngang sẽ bị coi là đơn phương chấm dứt hợp đồng trái pháp luật (Điều 39, 40). "
-                    "Bạn vui lòng cho biết lý do bạn muốn nghỉ việc không báo trước:"
+                    "Bạn muốn nghỉ ngay vì lý do gì và công ty đã xử lý sự việc đó thế nào?"
                 ),
                 clarification_options=[
                     "Bị công ty chậm trả lương hoặc không trả đủ lương",
@@ -442,11 +433,7 @@ class MaterialPremiseGate:
                     category="SEVERANCE_FACTS_MISSING",
                     missing_facts=["employment_duration", "termination_ground"],
                     clarification_question=(
-                        "Theo Điều 46 Bộ luật Lao động, trợ cấp thôi việc chỉ áp dụng khi người lao động đã làm việc thường xuyên "
-                        "từ đủ 12 tháng trở lên và chấm dứt hợp đồng theo một số trường hợp luật định (hết hạn, thỏa thuận...). "
-                        "Để đối chiếu đúng quy định, cần làm rõ:\n"
-                        "1. Bạn đã làm việc tại công ty được bao lâu (đã đủ 12 tháng chưa)?\n"
-                        "2. Lý do hai bên chấm dứt hợp đồng lao động là gì?"
+                        "Bạn đã làm việc tại công ty bao lâu và hợp đồng chấm dứt vì lý do gì?"
                     ),
                     clarification_options=[
                         "Đã làm việc từ đủ 12 tháng trở lên, hết hạn HĐ hoặc thỏa thuận nghỉ",
@@ -472,9 +459,7 @@ class MaterialPremiseGate:
                     category="MATERNITY_CALCULATION_MISSING_PREMISE",
                     missing_facts=["avg_salary_6m", "qualifying_period"],
                     clarification_question=(
-                        "Để tính chính xác số tiền trợ cấp thai sản theo Điều 38, 39 Luật BHXH, bạn vui lòng cung cấp thêm:\n"
-                        "1. Mức bình quân tiền lương tháng đóng BHXH của 6 tháng liền kề trước khi nghỉ sinh là bao nhiêu?\n"
-                        "2. Bạn đã đóng BHXH được bao nhiêu tháng trong vòng 12 tháng trước khi sinh con (đã đủ từ 6 tháng trở lên chưa)?"
+                        "Bạn nghỉ sinh từ tháng nào? Bạn đã tham gia BHXH vào những tháng nào và tiền lương làm căn cứ đóng từng tháng trước khi nghỉ là bao nhiêu?"
                     ),
                     clarification_options=[
                         "Đã đóng đủ từ 6 tháng trở lên trong 12 tháng trước sinh",
@@ -482,7 +467,7 @@ class MaterialPremiseGate:
                         "Tôi chưa rõ mức lương bình quân đóng BHXH",
                     ],
                     forbidden_provisions=[],
-                    reason="Maternity benefit calculation requires 6-month average salary and qualifying contribution period under Điều 38, 39 Luật BHXH",
+                    reason="Maternity benefit calculation requires 6-month average salary and qualifying contribution period under Điều 58, 59 Luật BHXH",
                 )
 
         # B. Sickness Calculation (Nghỉ ốm được bao nhiêu tiền?)
@@ -497,9 +482,8 @@ class MaterialPremiseGate:
                     category="SICKNESS_CALCULATION_MISSING_PREMISE",
                     missing_facts=["preceding_salary", "sick_days"],
                     clarification_question=(
-                        "Để tính số tiền trợ cấp ốm đau theo Điều 28 Luật BHXH và Thông tư 12/2025/TT-BNV, bạn vui lòng cho biết:\n"
-                        "1. Mức tiền lương đóng BHXH của tháng liền kề trước khi bạn nghỉ ốm là bao nhiêu?\n"
-                        "2. Bạn có chỉ định nghỉ ốm của cơ sở y tế trong bao nhiêu ngày làm việc?"
+                        "Trước khi nghỉ ốm, bạn đóng BHXH theo mức lương nào? "
+                        "Bạn có giấy chỉ định nghỉ trong khoảng thời gian nào và lịch làm việc của bạn ra sao?"
                     ),
                     clarification_options=[
                         "Đã có chỉ định nghỉ ốm và biết mức lương tháng liền kề",
@@ -507,7 +491,7 @@ class MaterialPremiseGate:
                         "Tôi không rõ",
                     ],
                     forbidden_provisions=[],
-                    reason="Sickness benefit calculation requires preceding salary and number of sick days under Điều 28 Luật BHXH",
+                    reason="Sickness benefit calculation requires preceding salary and number of sick days under Điều 45 Luật BHXH",
                 )
 
         # C. Lump-sum Social Insurance (Rút BHXH một lần được bao nhiêu tiền?)
@@ -522,9 +506,7 @@ class MaterialPremiseGate:
                     category="LUMP_SUM_BHXH_MISSING_PREMISE",
                     missing_facts=["avg_salary", "years_insured"],
                     clarification_question=(
-                        "Để tính số tiền BHXH một lần theo Điều 60 Luật BHXH và Nghị định 158/2025/NĐ-CP, bạn vui lòng cho biết:\n"
-                        "1. Tổng thời gian bạn đã tham gia đóng BHXH là bao nhiêu năm (cụ thể trước 2014 và từ 2014 trở đi)?\n"
-                        "2. Mức bình quân tiền lương tháng đóng BHXH toàn bộ quá trình của bạn là bao nhiêu?"
+                        "Bạn đã đóng BHXH trong những giai đoạn nào, theo mức lương hoặc thu nhập bao nhiêu? Bạn muốn nhận BHXH một lần theo trường hợp nào?"
                     ),
                     clarification_options=[
                         "Toàn bộ thời gian đóng từ năm 2014 trở đi",
@@ -532,7 +514,7 @@ class MaterialPremiseGate:
                         "Tôi không rõ mức lương bình quân đóng BHXH",
                     ],
                     forbidden_provisions=[],
-                    reason="Lump sum social insurance calculation requires contribution duration breakdown and average salary under Điều 60 Luật BHXH",
+                    reason="Lump sum social insurance calculation requires contribution duration breakdown and average salary under Điều 70 Luật BHXH",
                 )
 
         # D. Workplace Accident Employer Compensation (Bồi thường tai nạn lao động)
@@ -547,10 +529,8 @@ class MaterialPremiseGate:
                     category="ACCIDENT_COMPENSATION_MISSING_PREMISE",
                     missing_facts=["monthly_salary", "impairment_percent"],
                     clarification_question=(
-                        "Để tính chính xác số tiền bồi thường tai nạn lao động theo Điều 38 Luật An toàn, vệ sinh lao động và 06/VBHN-BNV, bạn vui lòng cho biết:\n"
-                        "1. Kết luận của Hội đồng giám định y khoa về tỷ lệ suy giảm khả năng lao động của bạn là bao nhiêu %?\n"
-                        "2. Mức tiền lương theo hợp đồng lao động làm căn cứ bồi thường là bao nhiêu?\n"
-                        "3. Tai nạn xảy ra do lỗi của người sử dụng lao động hay do lỗi của người lao động?"
+                        "Hội đồng giám định y khoa xác định mức suy giảm khả năng lao động là bao nhiêu? "
+                        "Tiền lương của bạn và kết luận điều tra về nguyên nhân tai nạn thế nào?"
                     ),
                     clarification_options=[
                         "Đã có kết quả giám định y khoa về tỷ lệ suy giảm %",

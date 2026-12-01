@@ -14,7 +14,28 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional, Set
+from functools import lru_cache
+from itertools import islice
+from typing import Any, Iterable, Optional
+
+from rag.conversational import fold_accents
+
+_FACT_WORDS = re.compile(
+    r"\b(?:chua|khong) (?:du(?:oc)?|dong|tham gia|gia nhap|huong|co|thuoc|chap hanh|dong y|lam viec)\b|"
+    r"\b(?:bat buoc|tu nguyen|ngay lam viec|ngay theo lich|khong xac dinh thoi han|"
+    r"dang (?:dong|huong)|nguoi dang (?:lam viec|nghi viec)|than nhan|"
+    r"truoc khi|sau khi|it nhat|nhieu nhat|toi thieu|toi da|duoi|vuot qua|tro len|tro xuong)\b"
+)
+_QUANTITY = re.compile(r"\d+(?:[.,:/-]\d+)*(?:\s*(?:%|(?:phan tram|tuoi|gio|phut|thang|nam|ngay|trieu|dong)\b))?")
+
+
+@lru_cache(maxsize=2048)
+def material_facts(question: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Keep qualifications and quantities attached to the FAQ that supplied a retrieval hint."""
+    wording = fold_accents(question)
+    numbers = tuple(re.sub(r"\s+", "", match[0]) for match in _QUANTITY.finditer(wording))
+    qualifiers = tuple(match[0] for match in _FACT_WORDS.finditer(wording))
+    return numbers, qualifiers
 
 
 @dataclass(frozen=True)
@@ -23,16 +44,15 @@ class AnchorLockDecision:
     reason: str
 
 
-def _article_set_from_chunks(chunks: Iterable[dict[str, Any]], limit: int = 12) -> Set[str]:
-    arts: Set[str] = set()
-    for c in chunks:
-        if len(arts) >= limit:
-            break
-        meta = c.get("metadata") or c
-        an = meta.get("article_number")
-        if an is not None and str(an).strip():
-            arts.add(str(an).strip().lower())
-    return arts
+def statutory_articles(chunks: Iterable[dict[str, Any]]) -> set[tuple[str, str]]:
+    articles = set()
+    for chunk in chunks:
+        meta = chunk.get("metadata") or chunk
+        document = str(meta.get("doc_id") or "").strip()
+        article = str(meta.get("article_number") or "").strip().lower()
+        if document and article:
+            articles.add((document, article))
+    return articles
 
 
 def _row_source(row: dict[str, Any]) -> str:
@@ -54,11 +74,7 @@ def evaluate_anchor_hard_lock(
     min_runner_up_margin: float = 0.05,
 ) -> AnchorLockDecision:
     """Decide whether a question-pattern match is safe to hard-lock."""
-    anchor_arts = {
-        str(a["article_number"]).strip().lower()
-        for a in (match_row.get("law_anchors") or [])
-        if a.get("article_number") is not None
-    }
+    anchor_arts = statutory_articles(match_row.get("law_anchors") or ())
     if not anchor_arts:
         return AnchorLockDecision(False, "no_law_anchors")
 
@@ -93,16 +109,11 @@ def evaluate_anchor_hard_lock(
                 f"law_anchor_only_high_bar seq_sim={sequence_similarity:.3f}",
             )
 
-    if retrieval_candidates:
-        retrieved_arts = _article_set_from_chunks(retrieval_candidates)
-        if retrieved_arts and not anchor_arts.intersection(retrieved_arts):
-            if source == "cantho" and sequence_similarity >= 0.97:
-                pass
-            else:
-                return AnchorLockDecision(
-                    False,
-                    "retrieval_disagrees_with_anchor_articles",
-                )
+    retrieved_arts = statutory_articles(islice(retrieval_candidates or (), 12))
+    if not anchor_arts.intersection(retrieved_arts):
+        return AnchorLockDecision(False, "retrieval_disagrees_with_anchor_articles")
+    if source == "law_anchor_only" and not anchor_arts.issubset(retrieved_arts):
+        return AnchorLockDecision(False, "retrieval_covers_only_part_of_anchor")
 
     # Material fact drift: anchor question encodes specific actors/facts; user omitted them.
     if source == "cantho" and sequence_similarity < 0.98:

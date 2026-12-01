@@ -14,12 +14,21 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Set, Union
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from pydantic import BaseModel, Field
 
 from config.settings import STRICT_CITATION_OWNERSHIP
-from rag.evidence_mapper import CitationSanitizer, EvidenceMapper, EvidenceMappingResult
+from rag.answer_presentation import claim_wording, issue_heading
+from rag.evidence_mapper import (
+    CitationSanitizer,
+    EvidenceMapper,
+    EvidenceMappingResult,
+    canonical_doc_family,
+    extract_cross_referenced_articles,
+    extract_cross_referenced_doc_articles,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +37,427 @@ _PHANTOM_CITATION_NOTICE = (
     "*Lưu ý hệ thống: Các viện dẫn điều/khoản không có trong căn cứ pháp lý đã được khóa "
     "đã được loại bỏ. Chỉ nên tin cậy nội dung tương ứng với mục **Căn cứ pháp lý** bên dưới.*"
 )
+
+
+_CURRENCY_AMOUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9_/])(\d+(?:[.,]\d+)*)[ \t]*"
+    r"(triệu(?:\s*(?:đồng|vnđ|vnd))?|nghìn(?:\s*(?:đồng|vnđ|vnd))?|ngàn(?:\s*(?:đồng|vnđ|vnd))?|vnđ|vnd|tr|k|đ|"
+    r"đồng(?!\s+(?:thời|ý|bộ|nhất|nghĩa|loạt|thuận|hành|tình|cảm|hồ|nghiệp|lương|đều)))\b",
+    re.IGNORECASE,
+)
+_CURRENCY_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9_/])(\d+(?:[.,]\d+)?)[ \t]*(?:đến|tới|-|–)[ \t]*(\d+(?:[.,]\d+)?)[ \t]*(triệu|nghìn|ngàn|tr|k)\b",
+    re.IGNORECASE,
+)
+_TABLE_CURRENCY_HEADER_RE = re.compile(
+    r"\(\s*(?:đồng|vnđ|vnd)(?:\s*/\s*(?:tháng|giờ|ngày|năm))?\s*\)|\bđơn\s+vị(?:\s+tính)?\s*:\s*(?:đồng|vnđ|vnd)\b|\bmức\s+lương[^|\n]{0,40}\b(?:đồng|vnđ|vnd)\b",
+    re.IGNORECASE,
+)
+_TABLE_GROUPED_NUM_RE = re.compile(r"(?<![A-Za-z0-9_/])(\d{1,3}(?:[.,]\d{3})+)(?![A-Za-z0-9_/])")
+
+
+def _parse_currency_number(raw_num: str) -> Optional[float]:
+    try:
+        if re.match(r"^\d{1,3}(?:\.\d{3})+$", raw_num):
+            return float(raw_num.replace(".", ""))
+        if re.match(r"^\d{1,3}(?:,\d{3})+$", raw_num):
+            return float(raw_num.replace(",", ""))
+        if "," in raw_num and "." not in raw_num:
+            return float(raw_num.replace(",", "."))
+        if "." in raw_num and "," not in raw_num:
+            return float(raw_num)
+        cleaned = raw_num.replace(".", "").replace(",", "")
+        return float(cleaned) if cleaned.isdigit() else None
+    except ValueError:
+        return None
+
+
+def extract_monetary_amounts_vnd(text: str) -> Set[int]:
+    """Extract normalized VND integer amounts (>= 10,000 VND) from Vietnamese prose and Markdown tables."""
+    amounts: Set[int] = set()
+    if not text:
+        return amounts
+    for m in _CURRENCY_AMOUNT_RE.finditer(text):
+        raw_num = m.group(1).strip()
+        unit = m.group(2).strip().lower()
+        val = _parse_currency_number(raw_num)
+        if val is None or val <= 0:
+            continue
+        if unit.startswith("triệu") or unit == "tr":
+            vnd = int(round(val * 1_000_000))
+        elif unit.startswith(("nghìn", "ngàn")) or unit == "k":
+            vnd = int(round(val * 1_000))
+        else:
+            vnd = int(round(val))
+        if vnd >= 10_000:
+            amounts.add(vnd)
+    for m_rng in _CURRENCY_RANGE_RE.finditer(text):
+        u_rng = m_rng.group(3).lower()
+        mult = 1_000_000 if u_rng in {"triệu", "tr"} else 1_000
+        for g_idx in (1, 2):
+            v_rng = _parse_currency_number(m_rng.group(g_idx).strip())
+            if v_rng is not None and v_rng > 0:
+                vnd_rng = int(round(v_rng * mult))
+                if vnd_rng >= 10_000:
+                    amounts.add(vnd_rng)
+    # Also extract dot/comma-grouped cell numbers inside Markdown tables whose header declares VND units
+    # (e.g. ND_293_2025#d3-k1: '| Vùng I | 5.310.000 | 25.500 |' under '(đồng/tháng)' / '(đồng/giờ)').
+    if "|" in text and _TABLE_CURRENCY_HEADER_RE.search(text):
+        for line in text.splitlines():
+            if "|" not in line:
+                continue
+            for m_cell in _TABLE_GROUPED_NUM_RE.finditer(line):
+                v_cell = _parse_currency_number(m_cell.group(1))
+                if v_cell is not None and v_cell >= 10_000:
+                    amounts.add(int(round(v_cell)))
+    return amounts
+
+
+_EMPLOYER_PERMISSION_CLAIM_PATTERN = (
+    r"(?:công ty|người sử dụng lao động|doanh nghiệp) (?:được phép|có quyền) "
+    r"(?:giữ bản chính|thu tiền cọc|yêu cầu đặt cọc)"
+)
+
+
+_POLARITY_CONTRADICTION_RULES: Tuple[Tuple[str, str, str], ...] = (
+    # (evidence_marker_regex, answer_contradiction_regex, human_reason)
+    (
+        r"lao động nam đang tham gia bảo hiểm xã hội|điều 53\b",
+        r"lao động nam.{0,40}chỉ được nghỉ thai sản.{0,15}nếu vợ.{0,50}(?:sáu|6|06) tháng",
+        "Quyền nghỉ thai sản của người cha không phụ thuộc điều kiện đóng BHXH của người mẹ.",
+    ),
+    (
+        r"điều 97\b|chậm trả lương từ 15 ngày",
+        r"chỉ phải trả lãi nếu không chứng minh được bất khả kháng",
+        "Điều kiện bồi thường khi trả lương chậm từ 15 ngày không bị loại bỏ do bất khả kháng.",
+    ),
+    (
+        r"có thể giao kết nhiều hợp đồng lao động|điều 19\b",
+        r"(?:chỉ được (?:phép )?(?:giao kết|ký) (?:một|01|1) hợp đồng|"
+        r"không được (?:phép )?(?:giao kết|ký) nhiều hợp đồng|"
+        r"(?:ký|giao kết|làm thêm).{0,35}công ty.{0,20}khác là (?:trái|vi phạm|không hợp pháp|bất hợp pháp))",
+        "Kết luận trái ngược Khoản 1 Điều 19 Bộ luật Lao động (người lao động có quyền giao kết nhiều hợp đồng lao động).",
+    ),
+    (
+        r"giao kết nhiều lần hợp đồng lao động xác định thời hạn|điều 149\b",
+        r"(?:người lao động cao tuổi(?![^.!?\n]{0,20}\bđược\s+(?:phép\s+)?(?:ký|giao kết)\s+nhiều\s+lần)[^.!?\n]{0,55}(?:chỉ được (?:phép )?(?:ký|giao kết) (?:thêm )?(?:một|01|1|hai|02|2) lần|không được (?:phép )?(?:ký|giao kết) nhiều lần hợp đồng(?:\s+lao động)?\s+xác định thời hạn)|"
+        r"(?:chỉ được (?:phép )?(?:ký|giao kết) (?:thêm )?(?:một|01|1|hai|02|2) lần|không được (?:phép )?(?:ký|giao kết) nhiều lần hợp đồng(?:\s+lao động)?\s+xác định thời hạn)\s+đối với người lao động cao tuổi|"
+        r"bắt buộc (?:phải )?chuyển sang hợp đồng không xác định thời hạn đối với người lao động cao tuổi)",
+        "Kết luận trái ngược Khoản 1 Điều 149 Bộ luật Lao động (người lao động cao tuổi được giao kết nhiều lần hợp đồng xác định thời hạn).",
+    ),
+    (
+        r"giấy phép lao động hết hiệu lực|điều 156\b",
+        r"giấy phép lao động.{0,45}(?:vẫn còn hiệu lực|tiếp tục có hiệu lực|không (?:bị )?hết hiệu lực|sử dụng tiếp cho công ty)",
+        "Kết luận trái ngược Khoản 2 Điều 156 Bộ luật Lao động (giấy phép lao động hết hiệu lực khi chấm dứt hợp đồng lao động).",
+    ),
+    (
+        r"không được sử dụng làm thêm giờ và làm việc vào ban đêm|chưa đủ 15 tuổi.{0,80}không được quá 04 giờ|điều 146\b",
+        r"(?:(?:14 tuổi|dưới 15 tuổi|chưa đủ 15 tuổi).{0,40}được (?:phép )?(?:làm thêm giờ|tăng ca|làm việc ban đêm)|"
+        r"được (?:phép )?(?:làm thêm giờ|tăng ca|làm việc ban đêm).{0,40}(?:14 tuổi|dưới 15 tuổi|chưa đủ 15 tuổi))",
+        "Kết luận trái ngược Khoản 1 Điều 146 Bộ luật Lao động (cấm sử dụng người chưa đủ 15 tuổi làm thêm giờ, làm ban đêm).",
+    ),
+    (
+        r"thông điệp dữ liệu.{0,80}có giá trị như hợp đồng lao động bằng văn bản",
+        r"(?:không có giá trị như hợp đồng lao động bằng văn bản|hợp đồng.{0,20}điện tử không có giá trị pháp lý)",
+        "Kết luận trái ngược Khoản 1 Điều 14 Bộ luật Lao động (hợp đồng điện tử có giá trị như hợp đồng bằng văn bản).",
+    ),
+    (
+        r"không được giữ bản chính giấy tờ tùy thân|biện pháp bảo đảm bằng tiền",
+        _EMPLOYER_PERMISSION_CLAIM_PATTERN,
+        "Kết luận trái ngược Điều 17 Bộ luật Lao động (cấm giữ bản chính giấy tờ và yêu cầu đặt cọc).",
+    ),
+    (
+        r"người sử dụng lao động không được quyền đơn phương chấm dứt|điều 37\b",
+        r"(?:không (?:cần|phải) báo trước[^.!?\n]{0,120}(?:điều 37\b|ốm đau.{0,30}đang điều trị|tai nạn.{0,30}đang điều trị)|"
+        r"(?:căn cứ|theo)[^.!?\n]{0,30}điều 37\b[^.!?\n]{0,90}không (?:cần|phải) báo trước)",
+        "Kết luận sai lệch căn cứ: Điều 37 Bộ luật Lao động quy định các trường hợp người sử dụng lao động bị cấm đơn phương chấm dứt hợp đồng lao động, không phải trường hợp chấm dứt không cần báo trước (khoản 3 Điều 36).",
+    ),
+    (
+        r"phạt tiền,?\s*cắt lương thay việc xử lý kỷ luật lao động|điều 127\b",
+        r"(?:công ty|doanh nghiệp|người sử dụng lao động|trưởng ca|quản lý) (?:được phép|có quyền) (?:phạt tiền|cắt lương|trừ tiền phạt vào (?:bảng )?lương)",
+        "Kết luận trái ngược Khoản 2 Điều 127 Bộ luật Lao động (nghiêm cấm phạt tiền, cắt lương thay việc xử lý kỷ luật lao động).",
+    ),
+)
+
+_DIGIT_WORDS = {word: value for value, word in enumerate("không một hai ba bốn năm sáu bảy tám chín".split())}
+_DIGIT_WORDS.update({"mốt": 1, "tư": 4, "lăm": 5, "bẩy": 7})
+_DIGIT_WORD = "(?:" + "|".join(_DIGIT_WORDS) + ")"
+_BELOW_HUNDRED = rf"(?:(?:{_DIGIT_WORD}\s+mươi|mười)(?:\s+{_DIGIT_WORD})?|{_DIGIT_WORD})"
+_SPOKEN_NUMBER = rf"(?:{_DIGIT_WORD}\s+trăm(?:\s+(?:(?:linh|lẻ)\s+)?{_BELOW_HUNDRED})?|{_BELOW_HUNDRED})"
+_DURATION = (rf"(?P<number>\d{{1,4}}|{_SPOKEN_NUMBER})\s+"
+             r"(?P<unit>ngày(?:\s+làm\s+việc)?|tháng|năm)\b")
+_SOURCE_DURATION = re.compile(r"(?<![\w/.,-])" + _DURATION, re.I)
+_MINIMUM_DURATION_CLAIM = re.compile(
+    r"\b(?:chỉ\s+[^.!?,;:\n]{0,75}?\b(?:từ(?: đủ)?|ít nhất|đủ)|phải\s+(?:từ(?: đủ)?|đủ|ít nhất))\s+"
+    + _DURATION + r"(?=\s+(?:trở lên\s+)?mới\s+(?:phải|được|thuộc|có|cần))", re.I,
+)
+_MINIMUM_DURATION_SOURCE = re.compile(r"\b(?:từ(?: đủ)?|ít nhất|tối thiểu|đủ)\s+" + _DURATION, re.I)
+_RECORD_DUTY = re.compile(r"chốt sổ|(?:hoàn (?:thành|tất) thủ tục )?xác nhận (?:thời gian đóng |quá trình đóng )?"
+                          r"(?:bảo hiểm|bhxh|bhtn)|trả (?:lại )?(?:bản (?:gốc|chính) )?(?:giấy tờ|sổ bảo hiểm|sổ bhxh)|"
+                          r"cung cấp bản sao", re.I)
+_STATUTORY_DEADLINE_CLAIM_RE = re.compile(
+    r"\b(?:trong\s+thời\s+hạn|thanh toán trong(?: vòng)?|thời hạn thanh toán(?: thông thường)? là|"
+    r"thời\s+hạn\s+báo\s+trước(?:\s+là|\s+ít\s+nhất)?|"
+    r"báo\s+trước\s+ít\s+nhất|thử\s+việc\s+(?:tối\s+đa(?:\s+là)?|không\s+quá)|"
+    r"(?:tối đa|chậm nhất)(?: là)?|không (?:được )?vượt quá|"
+    r"kéo\s+dài\s+nhưng\s+không\s+(?:được\s+)?quá|"
+    r"(?:chốt sổ(?: bhxh)?|trả (?:lại )?(?:giấy tờ|sổ(?: bhxh)?)) trong(?: vòng)?)\s+" + _DURATION,
+    re.IGNORECASE,
+)
+
+_PERCENT = r"(?P<value>\d+(?:[.,]\d+)?)\s*(?:%|phần\s+trăm\b)"
+_SOURCE_PERCENT = re.compile(r"(?<![\d.,])" + _PERCENT, re.I)
+_RATE_LIMIT = re.compile(
+    r"\b(?P<bound>ít nhất|tối thiểu|tối đa|nhiều nhất|không (?:được )?(?:thấp hơn|vượt quá|quá)|"
+    r"mức (?:sàn|trần) theo luật)(?:\s+(?:phải|là|bằng|đạt|trả|ở mức))*\s+" + _PERCENT, re.I,
+)
+_REPORTED_RATE = re.compile(
+    r"(?:\b(?:hợp đồng|thỏa thuận|công ty|doanh nghiệp|hai bên)\b[^,;.!?\n]{0,50}"
+    r"\b(?:cam kết|thỏa thuận|đề nghị|đã trả|hứa trả)|\btheo (?:hợp đồng|thỏa thuận)|"
+    r"\bkhông phải(?:\s+là)?)\s*[^,;.!?\n]*$", re.I,
+)
+
+
+def _is_floor(bound: str) -> bool:
+    return any(marker in bound.casefold() for marker in ("ít nhất", "tối thiểu", "thấp hơn", "sàn"))
+
+
+def _unsupported_rate_limit(answer: str, evidence: List[str]) -> Optional[str]:
+    """Reported pay is a case fact. A statutory floor or cap needs a percentage in the evidence."""
+    prose = answer.replace("**", "").replace("__", "")
+    # A draft can accept the user's proposed deduction and then quote the cap
+    # correctly. The later quotation does not repair the affirmative finding.
+    if re.search(r"khấu trừ|trừ lương", prose, re.I):
+        caps = [Decimal(m["value"].replace(",", ".")) for source in evidence for m in re.finditer(
+            r"mức khấu trừ (?:tiền )?lương hằng tháng không được quá\s+" + _PERCENT, source, re.I)]
+        for sentence in re.split(r"\n|;|(?<=[.!?])\s+", prose):
+            for match in re.finditer(r"\b(?:được(?: phép)?|có (?:thể|quyền))\s+(?:khấu trừ|trừ(?: lương)?)"
+                                     r"(?:\s+(?:đến|tới|ở mức|mức|tối đa|là))*\s+" + _PERCENT, sentence, re.I):
+                prefix = sentence[:match.start()]
+                if re.search(r"(?:không|chưa)(?:\s+thể)?\s*$", prefix, re.I):
+                    continue
+                # Attributed wording can repeat the proposed rate to reject it immediately.
+                if (re.search(r"(?:cho rằng|nói|tuyên bố|khẳng định|nhận định|ý kiến)\b[^.;!?]{0,70}$", prefix, re.I)
+                        and re.search(r"(?:là |thì )?(?:sai|trái luật|không (?:đúng|hợp pháp|có căn cứ))\b",
+                                      sentence[match.end():], re.I)):
+                    continue
+                if caps and Decimal(match["value"].replace(",", ".")) > min(caps):
+                    return f"Câu trả lời cho phép khấu trừ vượt mức tối đa {min(caps)}% trong căn cứ đã trích."
+    # A correct numeral alone does not preserve a strict voting threshold.
+    if "%" in prose and re.search(r"biểu quyết|tán thành|tỷ lệ đồng ý|thỏa ước|đình công", prose, re.I):
+        boundaries = {Decimal(m["value"].replace(",", ".")) for source in evidence
+                      for m in re.finditer(r"\bcó trên\s+" + _PERCENT +
+                          r"[^.;]{0,95}?(?:biểu quyết tán thành|đồng ý với nội dung lấy ý kiến đình công)", source, re.I)}
+        for sentence in re.split(r"\n|;|(?<=[.!?])\s+", prose):
+            for rate in _SOURCE_PERCENT.finditer(sentence):
+                if Decimal(rate["value"].replace(",", ".")) not in boundaries:
+                    continue
+                prefix, suffix = sentence[:rate.start()].lower(), sentence[rate.end():].lower()
+                inclusive = re.search(r"không (?:thấp|nhỏ|ít) hơn\s*$", prefix)
+                if ((not inclusive and re.search(r"(?:trên|hơn|vượt|quá)\s*$", prefix))
+                        or re.search(r"không phải(?: là| chỉ cần)?\s*$", prefix)
+                        or re.search(r"(?:không|chưa) (?:đủ|(?:được |thể )?ký)", suffix)):
+                    continue
+                if (inclusive or re.search(r"(?:ít nhất|từ|chỉ cần|tối thiểu(?:[^,;.]{0,135} là)?)\s*$", prefix)
+                        or re.match(r"\s*(?:người lao động\s+)?(?:(?:đồng ý|tán thành)\s+)?(?:thì |là |đã )?đủ\b", suffix)):
+                    return f"Căn cứ yêu cầu trên {rate['value']}% tán thành. Đúng {rate['value']}% chưa đạt ngưỡng biểu quyết."
+    claims = list(_RATE_LIMIT.finditer(prose))
+    if not claims:
+        return None
+    from rag.overtime_rates import day_of_rate_claim, source_day_floors
+    day_floors = source_day_floors("\n".join(evidence))
+    supported = {Decimal(m["value"].replace(",", ".")) for src in evidence for m in _SOURCE_PERCENT.finditer(src)}
+    directions = {}
+    for source in evidence:
+        for limit in _RATE_LIMIT.finditer(source):
+            number = Decimal(limit["value"].replace(",", "."))
+            directions.setdefault(number, set()).add(_is_floor(limit["bound"]))
+    for match in claims:
+        value = match["value"]
+        number = Decimal(value.replace(",", "."))
+        prefix = prose[:match.start()]
+        reported = _REPORTED_RATE.search(prefix)
+        if reported and not re.search(r"theo (?:quy định|(?:pháp )?luật)|luật quy định", reported[0], re.I):
+            continue
+        floor = _is_floor(match["bound"])
+        if floor and day_floors:
+            day = day_of_rate_claim(prose, match.start(), match.end())
+            if day and number not in day_floors.get(day, set()):
+                return f"Tỷ lệ {value}% không được căn cứ xác nhận cho loại ngày làm thêm đang xét."
+        if number in supported and (number not in directions or floor in directions[number]):
+            continue
+        return f"Căn cứ của kết luận này chưa xác nhận giới hạn “{match[0]}”."
+    return None
+
+
+def _duration_value(match: re.Match) -> tuple[int, str]:
+    raw = match["number"].lower()
+    if raw.isdigit():
+        number = int(raw)
+    else:
+        words = raw.split()
+        hundreds = _DIGIT_WORDS[words[0]] * 100 if words[1:2] == ["trăm"] else 0
+        if words[1:2] == ["trăm"]:
+            words = words[2:]
+        if words[:1] in (["linh"], ["lẻ"]):
+            words = words[1:]
+        tens = 0
+        if words[:1] == ["mười"]:
+            tens, words = 10, words[1:]
+        elif words[1:2] == ["mươi"]:
+            tens, words = _DIGIT_WORDS[words[0]] * 10, words[2:]
+        number = hundreds + tens + (_DIGIT_WORDS[words[0]] if words else 0)
+    unit = " ".join(match["unit"].lower().split())
+    return (number * 12, "tháng") if unit == "năm" else (number, unit)
+
+
+def _check_ungrounded_statutory_deadlines(
+    answer_text: str,
+    non_empty_ev: List[str],
+    allowed_input_texts: List[str],
+) -> Optional[str]:
+    body = re.split(
+        r"\n#{1,6}\s*(?:Nguyên văn điều khoản|Nội dung quy định|Căn cứ pháp lý)",
+        answer_text or "",
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0].replace("**", "").replace("__", "")
+    # A benefit that continues until a minimum is reached can last longer.
+    # The same numeral in the source cannot by itself substantiate a maximum.
+    cap_pattern = re.compile(r"\b(?:tối đa|nhiều nhất|không (?:được )?(?:vượt )?quá)\s+" + _DURATION, re.I)
+    minimum_benefits = {
+        _duration_value(m) for source in non_empty_ev
+        for m in re.finditer(r"\b(?:vẫn )?được (?:nghỉ|hưởng)[^.;:]{0,65}?cho đến khi đủ\s+" + _DURATION, source, re.I)
+    }
+    if minimum_benefits:
+        caps = {_duration_value(m) for source in non_empty_ev for m in cap_pattern.finditer(source)}
+        for claim in cap_pattern.finditer(body):
+            if (_duration_value(claim) in minimum_benefits - caps
+                    and not re.search(r"(?:không phải|không có nghĩa là|không thể kết luận)\s*$", body[:claim.start()], re.I)):
+                return "Câu trả lời biến thời gian hưởng tối thiểu trong căn cứ thành thời gian tối đa."
+    minimums = list(_MINIMUM_DURATION_CLAIM.finditer(body))
+    if minimums:
+        source_minimums = {_duration_value(m) for source in non_empty_ev for m in _MINIMUM_DURATION_SOURCE.finditer(source)}
+        for claim in minimums:
+            prefix = re.split(r"[.!?;\n]", body[:claim.start()])[-1]
+            if re.search(r"(?:không(?: (?:phải|đúng)(?: là| rằng)?)?|(?:cho|nói) rằng)\s*[“\"]?\s*$", prefix, re.I):
+                continue
+            if _duration_value(claim) not in source_minimums:
+                return f"Căn cứ được trích chưa xác nhận ngưỡng tối thiểu {claim['number']} {claim['unit']} cho điều kiện này."
+    claims = list(_STATUTORY_DEADLINE_CLAIM_RE.finditer(body))
+    if not claims:
+        return None
+    supported = {_duration_value(m) for text in non_empty_ev for m in _SOURCE_DURATION.finditer(text)}
+    from rag.statutory_lookup import settlement_limits
+    settlement_rules = {limits for text in non_empty_ev if (limits := settlement_limits(text))}
+    for match in claims:
+        duration = _duration_value(match)
+        # A deadline stated in a contract may be reported as a case fact.
+        # Merely repeating a number from the question cannot establish a legal deadline.
+        lead = re.split(r"[.!?;\n]", body[:match.start()])[-1].lower()
+        if (re.search(r"theo (?:hợp đồng|thỏa thuận|lời bạn)|(?:công ty|hai bên) (?:cam kết|hẹn)", lead)
+                and not re.search(r"theo (?:bộ |pháp )?luật|theo quy định|luật (?:buộc|quy định)", lead)
+                and any(duration == _duration_value(m) for text in allowed_input_texts if text
+                        for m in _SOURCE_DURATION.finditer(text))):
+            continue
+        if len(settlement_rules) == 1:
+            tail = re.split(r"[.!?;\n]", body[match.end():], maxsplit=1)[0].lower()
+            sentence = lead + " " + match[0].lower() + " " + tail
+            # A number in a payment clause does not also establish a records deadline.
+            if (_RECORD_DUTY.search(sentence) and "thanh toán" not in sentence and
+                    not re.search(r"không (?:quy định|ấn định|áp dụng)|chưa (?:có|xác định)", sentence)):
+                supported_for_records = any(
+                    _RECORD_DUTY.search(line) and "thanh toán" not in line.lower()
+                    and any(_duration_value(m) == duration for m in _SOURCE_DURATION.finditer(line))
+                    for source in non_empty_ev for line in source.splitlines()
+                )
+                if not supported_for_records:
+                    return (f"Điểm a và điểm b khoản 3 Điều 48 chưa xác nhận thời hạn {match['number']} {match['unit']} "
+                            "cho thủ tục bảo hiểm hoặc trả giấy tờ. Khoản 1 quy định thời hạn thanh toán tiền.")
+            if re.search(r"thanh toán", sentence) and re.search(r"chấm dứt hợp đồng|nghỉ việc|điều 48", sentence):
+                ordinary, cap = next(iter(settlement_rules))
+                has_exception = re.search(
+                    r"kéo dài|gia hạn|trường hợp đặc biệt|thay đổi cơ cấu|chấm dứt hoạt động|thiên tai|"
+                    r"dịch bệnh|sáp nhập|chia tách|hợp nhất|lý do kinh tế|hỏa hoạn|địch họa", lead + match[0], re.I,
+                ) or re.match(r"\s*[,()]?\s*(?:nếu|trong trường hợp|khi doanh nghiệp|khi công ty)\b", tail)
+                if match[0].lower().startswith("kéo dài"):
+                    cap_match = _SOURCE_DURATION.fullmatch(cap)
+                    if not cap_match or duration != _duration_value(cap_match):
+                        return f"Khoản 1 Điều 48 quy định thời hạn thanh toán khi được kéo dài tối đa là {cap}."
+                elif not has_exception and not re.search(r"báo trước|thử việc", match[0], re.I):
+                    ordinary_match = _SOURCE_DURATION.fullmatch(ordinary)
+                    if not ordinary_match or duration != _duration_value(ordinary_match):
+                        return f"Thời hạn thanh toán thông thường là {ordinary}. Mức {cap} cần có căn cứ kéo dài."
+        if duration in supported:
+            continue
+        return f"Thời hạn {match['number']} {match['unit']} không khớp với thời hạn và đơn vị trong căn cứ đã viện dẫn."
+    return None
+
+
+def check_entailment_and_numbers(
+    answer_text: str,
+    evidence_texts: List[str],
+    allowed_input_texts: List[str],
+    *,
+    document_numbers: Optional[List[str]] = None,
+) -> Tuple[Optional[str], List[int]]:
+    """Deterministic entailment polarity & monetary grounding verifier.
+
+    Returns (polarity_contradiction_reason, ungrounded_vnd_amounts).
+    """
+    ans_norm = re.sub(r"\s+", " ", (answer_text or "").lower()).strip()
+    if not ans_norm:
+        return None, []
+
+    non_empty_ev = [e.strip() for e in evidence_texts if e and e.strip()]
+    ev_joined = " \n ".join(non_empty_ev).lower()
+    if document_numbers is not None:
+        from rag.citation_integrity import unsupported_document_number
+        doc_error = unsupported_document_number(answer_text, non_empty_ev, document_numbers)
+        if doc_error:
+            return doc_error, []
+
+    from rag.claim_condition_guard import birth_order_conflation, first_claim_guard_failure
+    condition_error = birth_order_conflation(answer_text, non_empty_ev)
+    if condition_error:
+        return condition_error, []
+    claim_guard = first_claim_guard_failure(answer_text, non_empty_ev)
+    if claim_guard is not None:
+        return claim_guard.reason, []
+
+    # 1. Entailment polarity check against supplied statutory text
+    for ev_pat, contra_pat, reason in _POLARITY_CONTRADICTION_RULES:
+        if (not ev_joined or re.search(ev_pat, ev_joined, re.IGNORECASE)) and re.search(contra_pat, ans_norm, re.IGNORECASE):
+            if ev_joined:
+                return reason, []
+
+    # 2. Specific statutory/calculated monetary figure & statutory deadline check (only when real evidence content is present)
+    if not non_empty_ev:
+        return None, []
+
+    rate_error = _unsupported_rate_limit(answer_text, non_empty_ev)
+    if rate_error:
+        return rate_error, []
+    deadline_err = _check_ungrounded_statutory_deadlines(answer_text, non_empty_ev, allowed_input_texts)
+    if deadline_err:
+        return deadline_err, []
+
+    claimed_amounts = extract_monetary_amounts_vnd(answer_text)
+    if not claimed_amounts:
+        return None, []
+
+    allowed_amounts: Set[int] = set()
+    for src in non_empty_ev:
+        allowed_amounts |= extract_monetary_amounts_vnd(src)
+    for inp in allowed_input_texts:
+        if inp:
+            allowed_amounts |= extract_monetary_amounts_vnd(inp)
+
+    # Derived amounts must come from the deterministic calculator. A fine
+    # range alone never authorizes doubling wages, inputs or exceptions.
+
+    ungrounded = sorted(amt for amt in claimed_amounts if amt not in allowed_amounts)
+    return None, ungrounded
 
 
 def format_answer_markdown(text: str) -> str:
@@ -65,15 +495,20 @@ def format_answer_markdown(text: str) -> str:
         # Numbered items glued to previous sentences: e.g. "... kết luận. 1. Vấn đề ... 2. Vấn đề..."
         r"(?<=[.!?])\s+(?=(?:\d+\.\s+))",
         # Bullet transitions
-        r"(?<=[.!?])\s+(?=(?:[-*•]\s+))",
+        r"(?<=[.!?])[ \t]+(?=(?:[-*•]\s+))",
     ]
 
     for pat in major_section_patterns:
-        t = re.sub(pat, "\n\n", t, flags=re.IGNORECASE)
+        # Preserve related sentences within a list item. The last two rules can still separate glued items.
+        item = r"^[ \t]*(?:(?:\*\*)?\d+\.|[-*•])[ \t]+"
+        if pat not in major_section_patterns[-2:]:
+            item += r"[^\n]*"
+        t = re.sub(r"(?m)(^#{1,6} [^\n]*|" + item + r"|\*\*[^*\n]+\*\*)|" + pat,
+                   lambda match: match[1] or "\n\n", t, flags=re.IGNORECASE)
 
     # 3. Convert single newlines separating regular paragraphs into double newlines (\n\n)
     # But preserve bullet lists (- or * or • or 1.) and markdown headings (###)
-    t = re.sub(r"(?<!\n)\n(?!\n|[-*•]|\d+\.|###+)", "\n\n", t)
+    t = re.sub(r"(?<!\n)\n(?!\n|[ \t]*[-*•]\s|\d+\.|###+)", "\n\n", t)
 
     # 4. Ensure headings have clean margins
     t = re.sub(r"(?<!\n)\n(###+\s+[^\n]+)", r"\n\n\1", t)
@@ -190,6 +625,8 @@ class ValidatedResponse(BaseModel):
     evidence_coverage: Dict[str, Any] = Field(default_factory=dict)
     case_analysis: Dict[str, Any] = Field(default_factory=dict)
     unresolved_issue_ids: List[str] = Field(default_factory=list)
+    # Set only by backend canonical-source rendering, never from model JSON.
+    verbatim_legal_text: str = ""
 
 
 class OutputValidator:
@@ -246,7 +683,6 @@ class OutputValidator:
                     duration_months = num * 12 if m_dur.group(2).lower() == "năm" else num
 
         profile_map = {str(value(p, "issue_id", "")): p for p in (profiles or [])}
-        all_owned = {cid for cids in issue_evidence_map.values() for cid in cids}
         corrected = False
 
         # Small factual questions are not guaranteed to make the local model
@@ -263,6 +699,19 @@ class OutputValidator:
             profile_issue_id = str(value(profile, "issue_id", ""))
             profile_events = set(value(profile, "legal_events", []) or [])
             owned = set(issue_evidence_map.get(profile_issue_id, []))
+            exact_rules = {
+                "CONTRACT_APPENDIX": {"VBHN_18_2026#d22-k2", "VBHN_18_2026#d33-k2"},
+                "WORK_REASSIGNMENT_STOPPAGE": {"VBHN_18_2026#d29-k1", "VBHN_18_2026#d29-k4"},
+            }
+            if "INTERNAL_RULE_REGISTRATION" in profile_events:
+                from rag.internal_rules import evidence_ids
+                exact_rules["INTERNAL_RULE_REGISTRATION"] = set(evidence_ids(str(value(profile, "issue_text", ""))))
+            if profile_issue_id not in existing_issue_ids and any(
+                event in profile_events and required.issubset(owned) for event, required in exact_rules.items()
+            ):
+                findings.append(LegalFinding(issue_id=profile_issue_id,
+                    issue=str(value(profile, "issue_text", "") or "Điều kiện áp dụng")))
+                existing_issue_ids.add(profile_issue_id)
             if (
                 "CONTRACT_FORMATION_PRINCIPLES" in profile_events
                 and required_principles.issubset(owned)
@@ -320,14 +769,14 @@ class OutputValidator:
                 corrected = True
 
             if "SAFETY_WORK_REFUSAL" in events or (
-                "SAFETY_WORK_REFUSAL" in all_events and any(cid.startswith(("84_2015#d6", "VBHN_18_2026#d5")) for cid in owned)
+                "SAFETY_WORK_REFUSAL" in all_events and any(cid.startswith(("L_84_2015#d6", "84_2015#d6", "VBHN_18_2026#d5")) for cid in owned)
             ):
                 has_bonus_missing = "quy chế thưởng" in missing
                 finding.finding = (
                     "Căn cứ Điểm đ Khoản 1 Điều 6 Luật An toàn, vệ sinh lao động 2015 và Điểm d Khoản 1 Điều 5 Bộ luật Lao động 2019, "
                     "người lao động có quyền **từ chối làm công việc hoặc rời bỏ nơi làm việc** mà vẫn được trả đủ tiền lương và **không bị coi là vi phạm kỷ luật lao động** "
                     "khi thấy rõ có nguy cơ xảy ra tai nạn lao động đe dọa nghiêm trọng tính mạng hoặc sức khỏe của mình (đồng thời phải báo ngay cho người quản lý trực tiếp). "
-                    "Do đó, việc công ty đòi xử lý kỷ luật khiển trách người lao động trong trường hợp này là **trái quy định pháp luật**."
+                    "Nếu công ty xử lý kỷ luật chỉ vì người lao động thực hiện đúng quyền từ chối này thì việc xử lý đó là **trái quy định pháp luật**."
                     + (
                         " Riêng việc không xét thưởng chưa thể kết luận hợp pháp hay trái pháp luật khi chưa có quy chế thưởng, hợp đồng hoặc thỏa ước quy định điều kiện hưởng thưởng."
                         if has_bonus_missing
@@ -336,7 +785,7 @@ class OutputValidator:
                 )
                 support_safety = [
                     cid for cid in owned
-                    if cid.startswith(("84_2015#d6", "VBHN_18_2026#d5", "VBHN_18_2026#d104", "VBHN_18_2026#d127"))
+                    if cid.startswith(("L_84_2015#d6", "84_2015#d6", "VBHN_18_2026#d5", "VBHN_18_2026#d104", "VBHN_18_2026#d127"))
                 ]
                 if support_safety:
                     finding.supporting_chunk_ids = support_safety
@@ -381,11 +830,11 @@ class OutputValidator:
                 has_written_rule = "VBHN_18_2026#d14-k1" in owned
                 has_oral_exception = "VBHN_18_2026#d14-k2" in owned
                 finding.finding = (
-                    "**Kết luận:** Về nguyên tắc, doanh nghiệp không được để người lao động bắt đầu làm việc rồi sau đó mới giao kết hợp đồng. Khoản 2 Điều 13 yêu cầu hợp đồng lao động phải được giao kết trước khi nhận người lao động vào làm việc; việc hẹn ký sau không phải là một ngoại lệ.\n\n"
+                    "**Thời điểm giao kết:** Khoản 2 Điều 13 yêu cầu giao kết hợp đồng trước khi nhận người lao động vào làm việc: nếu trước đó chưa giao kết bằng bất kỳ hình thức nào thì nhận vào làm rồi mới giao kết là không đúng quy định.\n\n"
+                    "Cần phân biệt giao kết hợp đồng với ký văn bản. Chỉ từ ngày ký văn bản sau ngày bắt đầu làm việc không đủ để kết luận chưa giao kết hợp đồng trước khi nhận việc.\n\n"
                     + ("**Hình thức hợp đồng:** Nếu hợp đồng có thời hạn từ đủ 01 tháng trở lên, hợp đồng phải được giao kết bằng văn bản. Hợp đồng bằng văn bản giấy được lập thành 02 bản, mỗi bên giữ 01 bản; hợp đồng điện tử dưới dạng thông điệp dữ liệu có giá trị như hợp đồng bằng văn bản. " if has_written_rule else "")
-                    + ("Hợp đồng dưới 01 tháng có thể giao kết bằng lời nói, trừ các trường hợp đặc biệt luật quy định; nhưng thỏa thuận bằng lời nói đó vẫn phải được xác lập trước khi người lao động bắt đầu làm.\n\n" if has_oral_exception else "")
+                    + ("Hợp đồng dưới 01 tháng có thể giao kết bằng lời nói, trừ các trường hợp đặc biệt luật quy định. Nếu đã giao kết bằng lời nói hợp lệ trước khi nhận việc thì ký văn bản sau đó không có nghĩa là chưa giao kết trước khi nhận việc.\n\n" if has_oral_exception else "")
                     + ("**Nếu người lao động đã vào làm:** Việc chưa ký giấy không đương nhiên xóa quan hệ lao động. Nếu có công việc được trả lương và người lao động chịu sự quản lý, điều hành hoặc giám sát của doanh nghiệp thì quan hệ đó vẫn có thể được xác định là hợp đồng lao động từ thời điểm thực tế bắt đầu làm. " if has_definition else "")
-                    + "Việc ký văn bản sau đó không làm mất tiền lương và các quyền lợi đã phát sinh trong những ngày người lao động thực tế làm việc trước khi ký."
                 )
                 support = [
                     "VBHN_18_2026#d13-k2",
@@ -396,15 +845,55 @@ class OutputValidator:
                 finding.supporting_chunk_ids = [cid for cid in support if cid in owned]
                 corrected = True
 
+            if "INTERNAL_RULE_REGISTRATION" in events:
+                from rag.internal_rules import evidence_ids, grounded_answer
+                registration_query = str(value(profile, "issue_text", ""))
+                registration_answer = grounded_answer(registration_query, owned)
+                if registration_answer:
+                    finding.finding = registration_answer
+                    finding.supporting_chunk_ids = list(evidence_ids(registration_query))
+                    finding.grounding_status, finding.grounding_reason = "grounded", None
+                    corrected = True
+
+            appendix_sources = {"VBHN_18_2026#d22-k2", "VBHN_18_2026#d33-k2"}
+            if "CONTRACT_APPENDIX" in events and appendix_sources.issubset(owned):
+                finding.finding = (
+                    "Khoản 2 Điều 22 cho phép phụ lục quy định chi tiết, sửa đổi, bổ sung một số điều, khoản "
+                    "nhưng không được sửa đổi thời hạn hợp đồng lao động. Vì vậy việc thỏa thuận sửa lương "
+                    "bằng phụ lục không đồng nghĩa được kéo dài thời hạn hợp đồng bằng phụ lục. "
+                    "Khi hai bên thỏa thuận được, Khoản 2 Điều 33 cho phép ký phụ lục hoặc giao kết hợp đồng mới; "
+                    "việc chọn phụ lục vẫn phải tuân thủ giới hạn trên. Phụ lục sửa đổi, bổ sung phải ghi rõ "
+                    "nội dung điều, khoản sửa đổi, bổ sung và thời điểm có hiệu lực. Nếu phụ lục chỉ quy định chi tiết "
+                    "mà dẫn đến cách hiểu khác với hợp đồng thì thực hiện theo nội dung hợp đồng."
+                )
+                finding.supporting_chunk_ids = sorted(appendix_sources)
+                finding.grounding_status, finding.grounding_reason = "grounded", None
+                corrected = True
+
+            stoppage_sources = {"VBHN_18_2026#d29-k1", "VBHN_18_2026#d29-k4"}
+            if "WORK_REASSIGNMENT_STOPPAGE" in events and stoppage_sources.issubset(owned):
+                finding.finding = (
+                    "Không thể chỉ từ việc từ chối tạm chuyển quá giới hạn mà kết luận người lao động có lỗi "
+                    "và đương nhiên mất lương. Khoản 1 Điều 29 quy định: tạm chuyển làm công việc khác quá "
+                    "60 ngày làm việc cộng dồn trong một năm chỉ được thực hiện khi người lao động đồng ý bằng văn bản. "
+                    "Theo Khoản 4 Điều 29, nếu người lao động không đồng ý làm công việc khác quá giới hạn này "
+                    "mà phải ngừng việc thì người sử dụng lao động phải trả lương ngừng việc theo Điều 99 được dẫn chiếu. "
+                    "Mức tiền cụ thể cần đối chiếu nguyên nhân ngừng việc và căn cứ trả lương; chưa thể tự chọn một mức "
+                    "hoặc suy ra người lao động đã nghỉ việc, chấm dứt hợp đồng."
+                )
+                finding.supporting_chunk_ids = sorted(stoppage_sources)
+                finding.grounding_status, finding.grounding_reason = "grounded", None
+                corrected = True
+
             if "CONTRACT_FORMATION_PRINCIPLES" in events and {
                 "VBHN_18_2026#d15-k1",
                 "VBHN_18_2026#d15-k2",
             }.issubset(owned):
                 finding.finding = (
-                    "Nguyên tắc giao kết hợp đồng lao động gồm hai nhóm yêu cầu:\n\n"
-                    "1. **Về cách các bên giao kết:** tự nguyện, bình đẳng, thiện chí, hợp tác và trung thực.\n"
-                    "2. **Về quyền tự do thỏa thuận:** các bên được tự do giao kết hợp đồng lao động, nhưng nội dung thỏa thuận không được trái pháp luật, thỏa ước lao động tập thể và đạo đức xã hội.\n\n"
-                    "Đây là các nguyên tắc tại Điều 15. Những nội dung như công việc, tiền lương, thời giờ làm việc và bảo hiểm thuộc nghĩa vụ cung cấp thông tin, là một vấn đề pháp lý khác."
+                    "Hai bên phải tuân thủ hai nguyên tắc khi giao kết hợp đồng lao động theo Điều 15 Bộ luật Lao động.\n\n"
+                    "1. Hai bên giao kết trên cơ sở tự nguyện, bình đẳng, thiện chí, hợp tác và trung thực.\n"
+                    "2. Hai bên được tự do thỏa thuận, nhưng nội dung hợp đồng không được trái pháp luật, "
+                    "thỏa ước lao động tập thể và đạo đức xã hội."
                 )
                 finding.supporting_chunk_ids = [
                     "VBHN_18_2026#d15-k1",
@@ -437,12 +926,24 @@ class OutputValidator:
                 corrected = True
 
             if "EMPLOYER_PROHIBITED_ACTS" in events and ("VBHN_18_2026#d17-k1" in owned or "VBHN_18_2026#d17-k2" in owned):
+                # A retrieved sanction is not itself a request for a fine. Respect
+                # the intent of the individual issue even in a multi-issue reply.
+                issue_text = str(value(profile, "issue_text", "") or finding.issue or "").lower()
+                rule_only = value(profile, "intent", "") == "SUBSTANTIVE_RULE"
+                remedies_requested = not rule_only or bool(re.search(
+                    r"trả lại|lấy lại|đòi lại|khắc phục|lãi suất|tiền lãi", issue_text))
                 has_doc_ban = "VBHN_18_2026#d17-k1" in owned
                 has_deposit_ban = "VBHN_18_2026#d17-k2" in owned
-                has_sanction = "ND_283_2026#d15-k2" in owned and (
+                if rule_only and re.search(r"giữ|giấy tờ|căn cước|văn bằng|chứng chỉ", issue_text) and not re.search(
+                        r"đặt cọc|tiền cọc|tiền bảo đảm|bảo đảm bằng (?:tiền|tài sản)", issue_text):
+                    has_deposit_ban = False
+                if not (has_doc_ban or has_deposit_ban):
+                    continue
+                has_sanction = not rule_only and "ND_283_2026#d15-k2" in owned and (
                     "ND_283_2026#d15-k2-a" in owned or "ND_283_2026#d15-k2-b" in owned
                 )
-                has_remedy = "ND_283_2026#d15-k3-d" in owned or "ND_283_2026#d15-k3-đ" in owned
+                has_doc_remedy = remedies_requested and has_doc_ban and "ND_283_2026#d15-k3-d" in owned
+                has_deposit_remedy = remedies_requested and has_deposit_ban and "ND_283_2026#d15-k3-đ" in owned
                 parts_17: List[str] = []
                 if has_doc_ban:
                     parts_17.append(
@@ -460,36 +961,48 @@ class OutputValidator:
                     )
                 if has_sanction:
                     parts_17.append(
-                        "Theo khoản 2 Điều 15 Nghị định 283/2026/NĐ-CP, hành vi này có thể bị xử phạt tiền từ 20 đến 25 triệu đồng đối với cá nhân vi phạm (từ 40 đến 50 triệu đồng đối với tổ chức)."
+                        "Theo khoản 2 Điều 15 Nghị định 283/2026/NĐ-CP, khung tiền phạt ghi tại điều khoản này là từ 20 đến 25 triệu đồng. Cần đối chiếu thêm quy định về chủ thể và thời điểm áp dụng trước khi xác định mức phạt đối với tổ chức."
                     )
-                if has_remedy:
-                    if has_doc_ban and has_deposit_ban:
-                        parts_17.append(
-                            "Đồng thời, theo khoản 3 Điều 15 Nghị định 283/2026/NĐ-CP, người sử dụng lao động bị buộc phải trả lại bản chính giấy tờ tùy thân, văn bằng, chứng chỉ và hoàn trả khoản tiền, tài sản đã giữ trái quy định (kèm tiền lãi) cho người lao động."
-                        )
-                    elif has_doc_ban:
-                        parts_17.append(
-                            "Đồng thời, người sử dụng lao động bị buộc phải trả lại bản chính giấy tờ, văn bằng, chứng chỉ đã giữ cho người lao động."
-                        )
-                    else:
-                        parts_17.append(
-                            "Đồng thời, người sử dụng lao động bị buộc phải hoàn trả khoản tiền hoặc tài sản đã giữ trái quy định (kèm tiền lãi) cho người lao động."
-                        )
+                if has_doc_remedy:
+                    parts_17.append(
+                        "Theo điểm d khoản 3 Điều 15 Nghị định 283/2026/NĐ-CP, người sử dụng lao động bị buộc trả lại bản chính giấy tờ tùy thân, văn bằng, chứng chỉ đã giữ của người lao động."
+                    )
+                if has_deposit_remedy:
+                    parts_17.append(
+                        "Theo điểm đ khoản 3 Điều 15 Nghị định 283/2026/NĐ-CP, người sử dụng lao động bị buộc trả lại số tiền hoặc tài sản đã giữ của người lao động cộng khoản tiền lãi của số tiền đã giữ. "
+                        "Lãi được tính theo mức lãi suất tiền gửi không kỳ hạn cao nhất của các ngân hàng thương mại nhà nước công bố tại thời điểm xử phạt."
+                    )
                 parts_17.append(
                     "Người lao động có quyền từ chối nộp bản chính giấy tờ, từ chối nộp tiền đặt cọc và yêu cầu người sử dụng lao động tuân thủ đúng quy định pháp luật."
                     if (has_doc_ban and has_deposit_ban)
                     else "Người lao động có quyền từ chối nộp bản chính và yêu cầu người sử dụng lao động tuân thủ đúng quy định pháp luật."
+                    if has_doc_ban
+                    else "Người lao động có quyền từ chối nộp tiền đặt cọc để bảo đảm thực hiện hợp đồng lao động."
                 )
-                finding.finding = " ".join(parts_17)
-                support = [
-                    "VBHN_18_2026#d17-k1",
-                    "VBHN_18_2026#d17-k2",
-                    "ND_283_2026#d15-k2",
-                    "ND_283_2026#d15-k2-a",
-                    "ND_283_2026#d15-k2-b",
-                    "ND_283_2026#d15-k3-d",
-                    "ND_283_2026#d15-k3-đ",
-                ]
+                # A quoted permission claim and an explicit confirmation question
+                # need a direct denial. Do not negate questions about the worker's
+                # right to reclaim documents or claims that already deny permission.
+                issue_text = (finding.issue or "").lower()
+                false_permission = re.search(_EMPLOYER_PERMISSION_CLAIM_PATTERN, issue_text)
+                has_matching_ban = bool(false_permission and (
+                    has_doc_ban if "giữ bản chính" in false_permission[0] else has_deposit_ban
+                ))
+                confirms_claim = re.search(
+                    r"(?:khẳng định|ý kiến|quan điểm|điều|câu nói) (?:đó|này).{0,12}(?:đúng|hợp pháp).{0,8}không",
+                    issue_text,
+                )
+                finding.finding = ("Không. " if has_matching_ban and confirms_claim else "") + " ".join(parts_17)
+                support = []
+                if has_doc_ban:
+                    support.append("VBHN_18_2026#d17-k1")
+                if has_deposit_ban:
+                    support.append("VBHN_18_2026#d17-k2")
+                if has_sanction:
+                    support.extend(("ND_283_2026#d15-k2", "ND_283_2026#d15-k2-a", "ND_283_2026#d15-k2-b"))
+                if has_doc_remedy:
+                    support.append("ND_283_2026#d15-k3-d")
+                if has_deposit_remedy:
+                    support.append("ND_283_2026#d15-k3-đ")
                 finding.supporting_chunk_ids = [cid for cid in support if cid in owned]
                 finding.grounding_status = "grounded"
                 finding.grounding_reason = None
@@ -584,43 +1097,37 @@ class OutputValidator:
                 finding.grounding_reason = None
                 corrected = True
 
-            if ("MISASSIGNED_WORK_TERMINATION" in events or "MISASSIGNED_WORK_TERMINATION" in all_events) and ("VBHN_18_2026#d35-k2-a" in owned or "VBHN_18_2026#d35-k2-a" in all_owned):
-                has_d29 = "VBHN_18_2026#d29-k1" in owned or "VBHN_18_2026#d29-k2" in owned
-                f_issue_lower = str(finding.issue or "").lower()
-                is_comp_issue = any(k in f_issue_lower for k in ["bồi thường", "đền bù", "khoản tiền", "chi phí", "trách nhiệm tài chính"]) or (
-                    "2" in issue_id and not any(k in f_issue_lower for k in ["trái pháp luật", "hợp pháp"])
+            # A misassignment label is not proof that Article 29 is inapplicable.
+            # Keep the conclusion conditional and use only this issue's sources.
+            misassignment_sources = {"VBHN_18_2026#d35-k2-a", "VBHN_18_2026#d29-k1"}
+            if "MISASSIGNED_WORK_TERMINATION" in events and misassignment_sources.issubset(owned):
+                issue_text = str(value(profile, "issue_text", "") or "").lower()
+                is_comp_issue = any(k in issue_text for k in ["bồi thường", "đền bù", "trách nhiệm tài chính"])
+                finding.finding = (
+                    "Nếu người lao động không được bố trí đúng công việc, địa điểm hoặc điều kiện đã thỏa thuận "
+                    "và không thuộc trường hợp chuyển công việc hợp lệ tại Điều 29, điểm a Khoản 2 Điều 35 "
+                    "cho phép nghỉ không cần báo trước; khi đáp ứng điều kiện đó, việc nghỉ không bị coi là "
+                    "đơn phương chấm dứt hợp đồng lao động trái pháp luật vì không báo trước. "
+                    "Cần đối chiếu lý do điều chuyển, nội quy lao động, số ngày làm việc thực tế và văn bản đồng ý: "
+                    "Khoản 1 Điều 29 giới hạn 60 ngày làm việc cộng dồn trong một năm, vượt giới hạn này cần "
+                    "người lao động đồng ý bằng văn bản. Chỉ riêng thông tin làm công việc khác chưa thể "
+                    "khẳng định việc nghỉ là hợp pháp; không tự quy đổi số tháng thành số ngày làm việc."
                 )
-
-                if is_comp_issue:
-                    finding.finding = (
-                        "**Người lao động KHÔNG phải bồi thường** bất kỳ khoản tiền nào cho người sử dụng lao động.\n\n"
-                        + (
-                            "1. **Vi phạm của người sử dụng lao động về chuyển công việc:** Căn cứ Điều 29 Bộ luật Lao động 2019, người sử dụng lao động chỉ được tạm thời chuyển người lao động làm công việc khác so với hợp đồng lao động với thời hạn **tối đa không quá 60 ngày làm việc cộng dồn trong 01 năm**; trường hợp quá 60 ngày làm việc thì phải có sự đồng ý bằng văn bản của người lao động.\n\n"
-                            "2. **Quyền nghỉ việc không cần báo trước và không phải bồi thường:** "
-                            if has_d29
-                            else ""
-                        )
-                        + "Căn cứ Điều 40 Bộ luật Lao động 2019, nghĩa vụ bồi thường (nửa tháng tiền lương và khoản tiền tương ứng với tiền lương trong những ngày không báo trước) "
-                        "chỉ áp dụng khi người lao động đơn phương chấm dứt hợp đồng lao động trái pháp luật.\n\n"
-                        "Khi người lao động nghỉ việc vì lý do không được bố trí đúng công việc đã thỏa thuận trong hợp đồng (theo Điểm a Khoản 2 Điều 35 Bộ luật Lao động 2019), "
-                        "hành vi chấm dứt hợp đồng này là hoàn toàn hợp pháp và không vi phạm thời hạn báo trước, do đó người lao động không phải bồi thường."
+                support = ["VBHN_18_2026#d35-k2-a", "VBHN_18_2026#d29-k1"]
+                if is_comp_issue and "VBHN_18_2026#d40-k2" in owned:
+                    finding.finding += (
+                        " Nếu việc chấm dứt hợp đồng là hợp pháp theo ngoại lệ trên thì người lao động không phải "
+                        "bồi thường theo Khoản 2 Điều 40. Nếu chấm dứt trái pháp luật, khoản này quy định bồi thường "
+                        "nửa tháng tiền lương theo hợp đồng và khoản tiền tương ứng với tiền lương trong những ngày "
+                        "không báo trước. Các nghĩa vụ tài chính khác cần được xem xét theo căn cứ riêng."
                     )
-                    support_comp = ["VBHN_18_2026#d35-k2-a", "VBHN_18_2026#d29-k1", "VBHN_18_2026#d40-k1", "VBHN_18_2026#d40-k2"]
-                    finding.supporting_chunk_ids = [cid for cid in support_comp if cid in owned or cid in all_owned]
-                    corrected = True
-                else:
-                    finding.finding = (
-                        "**Việc tự ý nghỉ việc của người lao động KHÔNG bị coi là đơn phương chấm dứt hợp đồng lao động trái pháp luật.**\n\n"
-                        "1. **Quyền nghỉ việc không cần báo trước:** Căn cứ Điểm a Khoản 2 Điều 35 Bộ luật Lao động 2019, người lao động có quyền **đơn phương chấm dứt hợp đồng lao động không cần báo trước** "
-                        "nếu không được bố trí theo đúng công việc, địa điểm làm việc hoặc không được bảo đảm điều kiện làm việc theo thỏa thuận trong hợp đồng (trừ trường hợp quy định tại Điều 29).\n\n"
-                        "2. **Vi phạm của người sử dụng lao động về chuyển công việc:** Căn cứ Điều 29 Bộ luật Lao động 2019, người sử dụng lao động chỉ được tạm thời chuyển người lao động làm công việc khác so với hợp đồng vì lý do bất khả kháng hoặc nhu cầu sản xuất kinh doanh với thời hạn **tối đa không quá 60 ngày làm việc cộng dồn trong 01 năm**; trường hợp quá 60 ngày thì phải có sự đồng ý bằng văn bản của người lao động.\n\n"
-                        "Nếu người sử dụng lao động bố trí người lao động làm công việc khác vượt quá thời hạn 60 ngày mà không có văn bản đồng ý, người sử dụng lao động đã vi phạm nghĩa vụ bố trí công việc và người lao động hoàn toàn có quyền nghỉ việc ngay mà không cần báo trước."
-                    )
-                    support_cids = ["VBHN_18_2026#d35-k2-a"]
-                    if has_d29:
-                        support_cids.append("VBHN_18_2026#d29-k1")
-                    finding.supporting_chunk_ids = [cid for cid in support_cids if cid in owned]
-                    corrected = True
+                    support.append("VBHN_18_2026#d40-k2")
+                elif is_comp_issue:
+                    finding.finding += " Chưa có đủ điều khoản về nghĩa vụ bồi thường trong căn cứ của vấn đề này để kết luận khoản phải trả."
+                finding.supporting_chunk_ids = support
+                finding.grounding_status = "grounded"
+                finding.grounding_reason = None
+                corrected = True
 
         return corrected
 
@@ -629,19 +1136,16 @@ class OutputValidator:
         """Synthesizes structured Markdown advisory from discrete legal findings when top-level answer is missing or raw JSON."""
         if not findings:
             return ""
+        if len(findings) == 1:
+            return (findings[0].finding or "").strip()
         sections: List[str] = []
-        for idx, f in enumerate(findings, 1):
+        for f in findings:
             f_issue = (f.issue or "").strip()
             f_conclusion = (f.finding or "").strip()
             if not f_conclusion:
                 continue
 
-            # Add clean Markdown heading if issue exists
-            if f_issue:
-                heading = f"### {f_issue}" if not f_issue.startswith("#") else f_issue
-                sections.append(f"{heading}\n{f_conclusion}")
-            else:
-                sections.append(f"### Vấn đề {idx}\n{f_conclusion}")
+            sections.append(f"{issue_heading(len(sections) + 1, f_issue)}\n\n{f_conclusion}")
 
         return "\n\n".join(sections).strip()
 
@@ -1022,6 +1526,8 @@ class OutputValidator:
         expected_issues: Optional[List[Any]] = None,
         unsupported_issue_ids: Optional[List[str]] = None,
         case_analysis: Optional[Any] = None,
+        query_text: str = "",
+        calculator_context: str = "",
     ) -> ValidatedResponse:
         """Validates citations against available pool and constructs verified statutory citations."""
         raw_answer = legal_answer.answer.strip()
@@ -1031,8 +1537,11 @@ class OutputValidator:
         clarification_question = legal_answer.clarification_question
         findings = legal_answer.findings
         unsupported_set = set(unsupported_issue_ids or [])
+        eligible_ids = available_chunk_ids.intersection(chunk_registry)
+        if locked_chunk_ids is not None:
+            eligible_ids = eligible_ids.intersection(locked_chunk_ids)
         normalized_issue_map = {
-            str(issue_id): list(dict.fromkeys(chunk_ids))
+            str(issue_id): list(dict.fromkeys(cid for cid in chunk_ids if cid in eligible_ids))
             for issue_id, chunk_ids in (issue_evidence_map or {}).items()
         }
         expected_issue_ids = [
@@ -1058,7 +1567,7 @@ class OutputValidator:
         present_before_recovery = {f.issue_id for f in findings if f.issue_id}
         if expected_issue_ids and any(issue_id not in present_before_recovery for issue_id in expected_issue_ids):
             section_pattern = re.compile(
-                r"(?ms)^###\s*(?:Vấn\s*đề\s*)?(\d+)\s*[:.\-]?\s*([^\n]*)\n(.*?)(?=^###\s*|\Z)",
+                r"(?ms)^###[ \t]*(?:Vấn[ \t]*đề[ \t]*)?(\d+)[ \t]*[:.\-]?[ \t]*([^\n]*)\n(.*?)(?=^###[ \t]*|\Z)",
                 re.IGNORECASE,
             )
             recovered_sections: Dict[str, tuple[str, str]] = {}
@@ -1083,11 +1592,12 @@ class OutputValidator:
 
         # Handle abstention early
         if abstain:
-            final_answer = raw_answer if raw_answer else self.STANDARD_ABSTAIN_MSG
+            # This branch has no verified evidence. A model can emit both
+            # abstain=true and a confident legal claim in its answer/findings.
             return ValidatedResponse(
-                raw_answer=raw_answer,
-                final_answer=final_answer,
-                legal_findings=findings,
+                raw_answer=self.STANDARD_ABSTAIN_MSG,
+                final_answer=self.STANDARD_ABSTAIN_MSG,
+                legal_findings=[],
                 cited_chunk_ids=[],
                 rejected_chunk_ids=[],
                 formatted_citations="",
@@ -1095,7 +1605,7 @@ class OutputValidator:
                 clarification_question=None,
                 abstain=True,
                 abstain_reason=abstain_reason,
-                is_fully_grounded=True,
+                is_fully_grounded=False,
                 raw_evidence_validity=1.0,
             )
 
@@ -1118,6 +1628,7 @@ class OutputValidator:
                     f_res = evidence_mapper.map_evidence_tokens(f.evidence_ids)
                     f.supporting_chunk_ids = f_res.canonical_chunk_ids
 
+        model_reported_cids = set(valid_cids)
         # Phase 5E: Backend Citation Ownership (locked evidence takes authoritative precedence)
         if locked_chunk_ids is not None:
             # Backend strictly owns canonical citations
@@ -1130,13 +1641,13 @@ class OutputValidator:
                 }
                 valid_cids = [
                     lcid for lcid in locked_chunk_ids
-                    if lcid in allowed_union and (lcid in available_chunk_ids or lcid in chunk_registry)
+                    if lcid in allowed_union and lcid in eligible_ids
                 ]
-                for cid in allowed_union:
-                    if cid not in valid_cids and (cid in available_chunk_ids or cid in chunk_registry):
-                        valid_cids.append(cid)
             else:
-                valid_cids = [lcid for lcid in locked_chunk_ids if lcid in available_chunk_ids or lcid in chunk_registry]
+                valid_cids = [lcid for lcid in locked_chunk_ids if lcid in eligible_ids]
+            if evidence_mapper:
+                rejected_cids.extend(token for token in legal_answer.evidence_ids
+                    if (claimed := evidence_mapper.resolve_token(token)) and claimed not in valid_cids)
             meta_list = [chunk_registry[c] for c in valid_cids if c in chunk_registry]
             mapper = evidence_mapper or EvidenceMapper()
             formatted_citations = mapper.format_citations_from_metadata(meta_list)
@@ -1158,13 +1669,14 @@ class OutputValidator:
                     continue
 
                 issue_allowed = normalized_issue_map.get(issue_id, valid_cids)
-                issue_allowed = [cid for cid in issue_allowed if cid in available_chunk_ids or cid in chunk_registry]
+                issue_allowed = [cid for cid in issue_allowed if cid in valid_cids]
                 finding_cross_violation = False
+                resolved_for_finding: List[str] = []
                 if evidence_mapper and f.evidence_ids:
                     clean_tokens: List[str] = []
                     for token in f.evidence_ids:
                         resolved_cid = evidence_mapper.resolve_token(token)
-                        if resolved_cid and resolved_cid not in issue_allowed:
+                        if not resolved_cid or resolved_cid not in issue_allowed:
                             cross_issue_violation = True
                             finding_cross_violation = True
                             rejected_cids.append(str(token))
@@ -1178,6 +1690,8 @@ class OutputValidator:
                                 )
                             continue
                         clean_tokens.append(token)
+                        if resolved_cid and resolved_cid not in resolved_for_finding:
+                            resolved_for_finding.append(resolved_cid)
                     f.evidence_ids = clean_tokens
                 if finding_cross_violation:
                     if not f.evidence_ids:
@@ -1190,13 +1704,9 @@ class OutputValidator:
                         if issue_id:
                             invalid_grounding_issue_ids.add(issue_id)
                         continue
-                    else:
-                        f.supporting_chunk_ids = list(issue_allowed)
-                        f.grounding_status = "grounded"
-                        f.grounding_reason = None
-                f.supporting_chunk_ids = list(issue_allowed)
-                f.grounding_status = "grounded" if issue_allowed else "insufficient"
-                if not issue_allowed:
+                f.supporting_chunk_ids = list(resolved_for_finding) if resolved_for_finding else list(issue_allowed)
+                f.grounding_status = "grounded" if f.supporting_chunk_ids else "insufficient"
+                if not f.supporting_chunk_ids:
                     f.finding = "Chưa đủ căn cứ trong cơ sở dữ liệu để kết luận vấn đề này."
                     f.evidence_ids = []
                     f.grounding_reason = "Không có căn cứ thuộc đúng vấn đề."
@@ -1229,7 +1739,7 @@ class OutputValidator:
             )
 
         # Fallback path: If model emitted raw chunk IDs instead of En tokens
-        if not valid_cids and legal_answer.cited_chunk_ids:
+        if locked_chunk_ids is None and not valid_cids and legal_answer.cited_chunk_ids:
             for cid in legal_answer.cited_chunk_ids:
                 clean_cid = cid.strip()
                 if clean_cid in available_chunk_ids and clean_cid in chunk_registry:
@@ -1244,10 +1754,11 @@ class OutputValidator:
             formatted_citations = mapper.format_citations_from_metadata(meta_list)
 
         # Fallback: if model provided findings with direct En references
-        if not valid_cids and findings and evidence_mapper:
+        if locked_chunk_ids is None and not valid_cids and findings and evidence_mapper:
             for f in findings:
                 if f.evidence_ids:
                     f_res = evidence_mapper.map_evidence_tokens(f.evidence_ids)
+                    rejected_cids.extend(f_res.invalid_evidence_ids)
                     for c in f_res.canonical_chunk_ids:
                         if c not in valid_cids:
                             valid_cids.append(c)
@@ -1256,6 +1767,17 @@ class OutputValidator:
                 meta_list = [chunk_registry[c] for c in valid_cids if c in chunk_registry]
                 mapper = evidence_mapper or EvidenceMapper()
                 formatted_citations = mapper.format_citations_from_metadata(meta_list)
+
+        # Locks define which evidence may be cited. When every claim has explicit,
+        # validated ownership, display only its sources (plus required bridges below).
+        if (locked_chunk_ids and evidence_mapper and findings and not rejected_cids and not unsupported_set
+                and all(f.evidence_ids and f.supporting_chunk_ids and f.grounding_status == "grounded" for f in findings)):
+            used = model_reported_cids.union(cid for f in findings for cid in f.supporting_chunk_ids)
+            if used and used < set(valid_cids):
+                valid_cids = [cid for cid in valid_cids if cid in used]
+                formatted_citations = evidence_mapper.format_citations_from_metadata(
+                    [chunk_registry[cid] for cid in valid_cids if cid in chunk_registry]
+                )
 
         # Enforce statutory bridge preservation:
         # If NĐ 145 Điều 7 is cited and its delegating provision BLLĐ Điều 35k1d was provided in context, attach bridge
@@ -1268,9 +1790,9 @@ class OutputValidator:
 
         # If no citations found and answer asserts law without clarification
         if not valid_cids and not needs_clarification:
-            if not available_chunk_ids:
+            if not available_chunk_ids or locked_chunk_ids == []:
                 return ValidatedResponse(
-                    raw_answer=raw_answer,
+                    raw_answer=self.STANDARD_ABSTAIN_MSG,
                     final_answer=self.STANDARD_ABSTAIN_MSG,
                     legal_findings=[],
                     cited_chunk_ids=[],
@@ -1311,12 +1833,16 @@ class OutputValidator:
             final_answer = self.synthesize_answer_from_findings(findings)
 
         # If model generated structured findings and raw_answer was only an introductory clause, append findings
-        if findings:
+        if len(findings) == 1 and claim_wording(final_answer) == claim_wording(findings[0].finding or ""):
+            # One verified sentence is enough even when only the finding has an inline citation.
+            if re.search(r"\[E\d+\]|\(E\d+\)", findings[0].finding or ""):
+                final_answer = findings[0].finding
+        elif findings:
             findings_bullets = []
             for f in findings:
                 f_text = (f.finding or "").strip()
                 if f_text and f_text not in final_answer:
-                    bullet = f"- **{f.issue}**: {f_text}" if f.issue else f"- {f_text}"
+                    bullet = f"- {f_text}"
                     findings_bullets.append(bullet)
             if findings_bullets:
                 if final_answer.rstrip().endswith(":") or final_answer.rstrip().endswith("sau:"):
@@ -1328,20 +1854,24 @@ class OutputValidator:
             if clarification_question not in final_answer:
                 final_answer += f"\n\nĐể đối chiếu đúng quy định áp dụng cho trường hợp cụ thể, cần làm rõ thêm: {clarification_question}"
 
+        raw_finding_texts: Dict[int, str] = {id(f): str(f.finding or "") for f in findings}
         # Replace technical tokens like [E1], (E1) with user-friendly statutory citations
         if evidence_mapper:
-            final_answer = evidence_mapper.replace_evidence_tokens_in_text(final_answer)
+            citation_ids = set(valid_cids)
+            final_answer = evidence_mapper.replace_evidence_tokens_in_text(final_answer, citation_ids)
             for f in findings:
                 if f.finding:
-                    f.finding = evidence_mapper.replace_evidence_tokens_in_text(f.finding)
+                    finding_ids = citation_ids.intersection(f.supporting_chunk_ids or ())
+                    f.finding = evidence_mapper.replace_evidence_tokens_in_text(f.finding, finding_ids)
         else:
             final_answer = re.sub(r"\[\s*E\d+\s*\]|\(\s*E\d+\s*\)", "", final_answer)
             for f in findings:
                 if f.finding:
                     f.finding = re.sub(r"\[\s*E\d+\s*\]|\(\s*E\d+\s*\)", "", f.finding)
 
-        # Phase 5H.3: CitationSanitizer - Enforce Backend-Owned Citations
+        # Phase 5H.3: CitationSanitizer - Enforce Backend-Owned Citations + Verbatim Cross-References
         allowed_articles: Set[str] = set()
+        allowed_doc_articles: Set[Tuple[str, str]] = set()
         citation_scope_ids: List[str] = []
         if STRICT_CITATION_OWNERSHIP and locked_chunk_ids:
             citation_scope_ids = list(dict.fromkeys(locked_chunk_ids))
@@ -1353,24 +1883,52 @@ class OutputValidator:
             citation_scope_ids = list(
                 dict.fromkeys(list(citation_scope_ids) + list(available_chunk_ids))
             )
+        scope_chunks_for_xref: List[Any] = []
         for cid in citation_scope_ids:
             meta = chunk_registry.get(cid, {})
+            if meta:
+                scope_chunks_for_xref.append(meta)
             art = meta.get("article_number")
-            if art is not None:
-                allowed_articles.add(str(art).strip())
+            if art is not None and str(art).strip():
+                art_str = str(art).strip()
+                allowed_articles.add(art_str)
+                fam = (
+                    canonical_doc_family(str(meta.get("doc_id") or meta.get("document_no") or cid))
+                    or canonical_doc_family(str(meta.get("document_title") or ""))
+                )
+                if fam:
+                    allowed_doc_articles.add((fam, art_str.lower()))
         for cid in valid_cids:
             meta = chunk_registry.get(cid, {})
             art = meta.get("article_number")
-            if art is not None and not STRICT_CITATION_OWNERSHIP:
+            if art is not None and not STRICT_CITATION_OWNERSHIP and str(art).strip():
                 allowed_articles.add(str(art).strip())
+
+        if evidence_mapper is not None:
+            scope_chunks_for_xref.extend(evidence_mapper._registry.values())
+        if scope_chunks_for_xref:
+            allowed_articles |= extract_cross_referenced_articles(scope_chunks_for_xref)
+            allowed_doc_articles |= extract_cross_referenced_doc_articles(scope_chunks_for_xref)
 
         sanitized_final, phantoms = CitationSanitizer.sanitize(
             text=final_answer,
             allowed_article_numbers=allowed_articles,
             evidence_mapper=evidence_mapper,
+            allowed_doc_articles=allowed_doc_articles or None,
         )
         final_answer = sanitized_final
-        phantom_list = [p.raw_reference for p in phantoms]
+        from rag.citation_integrity import unsupported_provisions
+        displayed = {b.chunk_id: b.content for b in evidence_mapper._registry.values()} if evidence_mapper else {}
+        selected_rows = []
+        for cid in valid_cids:
+            if cid in chunk_registry:
+                row = chunk_registry[cid]
+                body = str(row.get("content") or "").strip()
+                shown = displayed.get(cid, "")
+                if body.endswith(":") and shown.startswith(body):
+                    row = dict(row, content=shown)
+                selected_rows.append(row)
+        phantom_list = [p.raw_reference for p in phantoms] + unsupported_provisions(final_answer, selected_rows)
         had_phantom_articles = bool(phantom_list)
 
         for f in findings:
@@ -1379,8 +1937,185 @@ class OutputValidator:
                     text=f.finding,
                     allowed_article_numbers=allowed_articles,
                     evidence_mapper=evidence_mapper,
+                    allowed_doc_articles=allowed_doc_articles or None,
                 )
                 f.finding = f_sanitized
+
+        # Deterministic Entailment Polarity & Currency Numeric Grounding Check:
+        # Stop blindly marking findings/answers as grounded when conclusions invert the cited
+        # statute or fabricate specific VND monetary amounts absent from query, calculator, and [E#]!
+        ev_texts_for_check: List[str] = []
+        cited_document_numbers = []
+        for cid in dict.fromkeys(valid_cids):
+            c_meta = chunk_registry.get(cid)
+            if c_meta:
+                cited_document_numbers.append(str(c_meta.get("document_no") or ""))
+                c_art = c_meta.get("article_number")
+                c_title = c_meta.get("article_title") or ""
+                c_hdr = f"Điều {c_art} {c_title}".strip() if c_art is not None else str(c_title).strip()
+                c_body = str(c_meta.get("content") or "").strip()
+                if c_hdr or c_body:
+                    ev_texts_for_check.append(f"{c_hdr} {c_body}".strip())
+        if evidence_mapper is not None:
+            for blk in evidence_mapper._registry.values():
+                if blk.chunk_id not in valid_cids:
+                    continue
+                cited_document_numbers.append(str(blk.document_no or ""))
+                b_hdr = (
+                    f"Điều {blk.article_number} {blk.article_title or ''}".strip()
+                    if blk.article_number is not None
+                    else str(blk.article_title or "").strip()
+                )
+                b_body = str(blk.content or "").strip()
+                if b_hdr or b_body:
+                    ev_texts_for_check.append(f"{b_hdr} {b_body}".strip())
+
+        allowed_inputs_for_check: List[str] = [
+            query_text,
+            calculator_context,
+            str(getattr(case_analysis, "raw_query", "") or ""),
+        ]
+        for iss in expected_issues or []:
+            allowed_inputs_for_check.append(str(getattr(iss, "raw_issue_text", "") or ""))
+            allowed_inputs_for_check.append(str(getattr(iss, "raw_query", "") or ""))
+        # Model-written issue labels are not input evidence. Otherwise a model
+        # could repeat an invented amount in its own label and authorize it.
+
+        entailment_or_numeric_failed = False
+        entailment_failure_reason: Optional[str] = None
+        if valid_cids or not needs_clarification:
+            from rag.answer_claims import without_issue_labels
+            from rag.answer_presentation import is_only_question_echo
+            claim_body = without_issue_labels(final_answer, (f.issue for f in findings))
+            ans_contra, ans_ungrounded_nums = check_entailment_and_numbers(
+                claim_body,
+                ev_texts_for_check,
+                allowed_inputs_for_check,
+                document_numbers=cited_document_numbers,
+            )
+            if not ans_contra and valid_cids and len(expected_issue_ids) <= 1:
+                from rag.claim_condition_guard import check_cross_issue_citation_support
+                cited_rows = {cid: dict(chunk_registry[cid]) for cid in valid_cids if cid in chunk_registry}
+                if evidence_mapper:
+                    for block in evidence_mapper._registry.values():
+                        if block.chunk_id in cited_rows:
+                            cited_rows[block.chunk_id].update(content=block.content, article_title=block.article_title)
+                ans_contra = check_cross_issue_citation_support(
+                    claim_body, list(cited_rows.values()),
+                    issue_text=query_text,
+                )
+            if is_only_question_echo(claim_body, query_text):
+                ans_contra = "Câu trả lời lặp lại câu hỏi và chưa đưa ra kết luận từ căn cứ được viện dẫn."
+            if ans_contra or ans_ungrounded_nums:
+                entailment_or_numeric_failed = True
+                if ans_contra:
+                    entailment_failure_reason = ans_contra
+                else:
+                    formatted_nums = ", ".join(f"{n:,}".replace(",", ".") + " đồng" for n in ans_ungrounded_nums)
+                    entailment_failure_reason = (
+                        f"Phát hiện con số tiền tệ không có trong căn cứ pháp lý hoặc dữ kiện đầu vào: {formatted_nums}."
+                    )
+
+            from rag.claim_condition_guard import first_claim_guard_failure
+            blocks_by_cid = (
+                {blk.chunk_id: blk for blk in evidence_mapper._registry.values()}
+                if evidence_mapper is not None
+                else {}
+            )
+            for f in findings:
+                if f.grounding_status in {"insufficient", "missing"}:
+                    continue
+                finding_chunks: List[Dict[str, Any]] = []
+                finding_evidence: List[str] = []
+                for cid in f.supporting_chunk_ids:
+                    meta_entry = dict(chunk_registry.get(cid) or {})
+                    blk = blocks_by_cid.get(cid)
+                    if blk is not None:
+                        meta_entry.setdefault("chunk_id", cid)
+                        if not meta_entry.get("document_no"):
+                            meta_entry["document_no"] = blk.document_no
+                        raw_body = str(meta_entry.get("content") or "").strip()
+                        # The model sees the assembled provision, including the
+                        # points governed by an article or clause introduction.
+                        if blk.content and (not raw_body or raw_body.endswith(":") and blk.content.startswith(raw_body)):
+                            meta_entry["content"] = blk.content
+                        if not meta_entry.get("article_title") and blk.article_title:
+                            meta_entry["article_title"] = blk.article_title
+                        if not meta_entry.get("document_title") and blk.document_title:
+                            meta_entry["document_title"] = blk.document_title
+                    if meta_entry:
+                        finding_chunks.append(meta_entry)
+                        hdr = str(meta_entry.get("article_title") or "").strip()
+                        body = str(meta_entry.get("content") or "").strip()
+                        if hdr or body:
+                            finding_evidence.append(f"{hdr} {body}".strip())
+                f_guard = first_claim_guard_failure(
+                    raw_finding_texts.get(id(f), f.finding or ""),
+                    finding_evidence,
+                    cited_chunks=finding_chunks,
+                    issue_text=expected_issue_titles.get(f.issue_id or "") or (query_text if len(findings) == 1 else f.issue) or "",
+                )
+                f_contra, f_ungrounded_nums = check_entailment_and_numbers(
+                    f.finding or "",
+                    finding_evidence,
+                    allowed_inputs_for_check,
+                    document_numbers=[str(row.get("document_no") or "") for row in finding_chunks],
+                )
+                if f_guard is not None:
+                    f.grounding_status = (
+                        "insufficient"
+                        if f_guard.category in {"missing_condition", "cross_issue_citation"}
+                        else "contradicted"
+                    )
+                    f.grounding_reason = f_guard.reason
+                    entailment_or_numeric_failed = True
+                    if not entailment_failure_reason:
+                        entailment_failure_reason = f_guard.reason
+                    if f.issue_id:
+                        invalid_grounding_issue_ids.add(f.issue_id)
+                elif f_contra:
+                    f.grounding_status = "contradicted"
+                    f.grounding_reason = f_contra
+                    entailment_or_numeric_failed = True
+                    if not entailment_failure_reason:
+                        entailment_failure_reason = f_contra
+                    if f.issue_id:
+                        invalid_grounding_issue_ids.add(f.issue_id)
+                elif f_ungrounded_nums:
+                    f.grounding_status = "insufficient"
+                    f.grounding_reason = "Số tiền nêu trong kết luận không có trong căn cứ hoặc kết quả tính toán."
+                    entailment_or_numeric_failed = True
+                    if f.issue_id:
+                        invalid_grounding_issue_ids.add(f.issue_id)
+                elif ans_contra and len(findings) == 1:
+                    f.grounding_status = "contradicted"
+                    f.grounding_reason = ans_contra
+                    if f.issue_id:
+                        invalid_grounding_issue_ids.add(f.issue_id)
+                elif ans_ungrounded_nums and len(findings) == 1:
+                    f.grounding_status = "insufficient"
+                    f.grounding_reason = entailment_failure_reason
+                    if f.issue_id:
+                        invalid_grounding_issue_ids.add(f.issue_id)
+
+        # A request for another fact may still contain an assertion about the law.
+        # If its evidence failed, no free-text model field may reach the next turn.
+        if needs_clarification and (
+            not valid_cids or entailment_or_numeric_failed or had_phantom_articles or rejected_cids
+            or unsupported_set or cross_issue_violation
+            or any(f.grounding_status in {"missing", "insufficient", "contradicted"} for f in findings)
+        ):
+            missing = (case_analysis.question_for_missing_facts()
+                       if case_analysis is not None and hasattr(case_analysis, "question_for_missing_facts") else "")
+            prompt = missing or "Bạn có thể cho biết thêm hoàn cảnh và quyền lợi cụ thể bạn muốn đối chiếu không?"
+            return ValidatedResponse(
+                raw_answer=prompt, final_answer=prompt, clarification_question=prompt,
+                needs_clarification=True, is_fully_grounded=False,
+                abstain_reason=entailment_failure_reason or "Missing verified evidence for clarification",
+                cited_chunk_ids=[], rejected_chunk_ids=rejected_cids, formatted_citations="",
+                phantom_citations=phantom_list, raw_evidence_validity=raw_validity,
+                unresolved_issue_ids=sorted(set(expected_issue_ids) | invalid_grounding_issue_ids | unsupported_set),
+            )
 
         # Apply clean Markdown paragraph formatting defensively
         final_answer = format_answer_markdown(final_answer)
@@ -1405,13 +2140,14 @@ class OutputValidator:
             needs_clarification=needs_clarification,
             clarification_question=clarification_question,
             abstain=False,
-            abstain_reason=None,
+            abstain_reason=entailment_failure_reason,
             is_fully_grounded=(
                 len(rejected_cids) == 0
                 and not unsupported_set
                 and not had_phantom_articles
-                and all(f.grounding_status not in {"insufficient", "missing"} for f in findings)
-                and (len(valid_cids) > 0 or needs_clarification)
+                and not entailment_or_numeric_failed
+                and all(f.grounding_status not in {"insufficient", "missing", "contradicted"} for f in findings)
+                and bool(valid_cids)
             ),
             raw_evidence_validity=raw_validity,
             phantom_citations=phantom_list,
@@ -1420,7 +2156,7 @@ class OutputValidator:
                     invalid_grounding_issue_ids
                 ).union({
                     f.issue_id for f in findings
-                    if f.issue_id and f.grounding_status in {"insufficient", "missing"}
+                    if f.issue_id and f.grounding_status in {"insufficient", "missing", "contradicted"}
                 })
             ),
         )

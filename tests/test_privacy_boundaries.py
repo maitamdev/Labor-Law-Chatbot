@@ -89,10 +89,15 @@ def test_export_uses_authenticated_owner_not_supplied_target(monkeypatch):
         def identity(self):
             return PROFILE
 
+        def rpc(self, name):
+            assert name == "my_history_version"
+            return 0
+
         def rows(self, table, **kwargs):
             assert table == "conversations"
             assert kwargs["filters"] == {"owner_id": "eq." + OWNER}
-            return [{"payload": {"messages": [{"content": "MY PRIVATE CHAT"}]}}]
+            assert kwargs["select"] == "owner_id,id,payload"
+            return [{"owner_id": OWNER, "id": "mine", "payload": {"id": "mine", "messages": [{"content": "MY PRIVATE CHAT"}]}}]
 
     controller.dispatch_portal(
         Client(), PROFILE, {"type": "account_export_history", "id": OTHER, "fields": {"owner_id": OTHER}}
@@ -118,6 +123,9 @@ def test_erased_history_invalidates_other_device_snapshot_and_stale_save():
         version = 0
         data = [{"id": "private", "messages": []}]
 
+        def identity(self):
+            return {"id": OWNER}
+
         def rpc(self, fn, body=None):
             if fn == "my_history_version":
                 return self.version
@@ -125,7 +133,7 @@ def test_erased_history_invalidates_other_device_snapshot_and_stale_save():
                 raise AccountError("history erased")
 
         def rows(self, *args, **kwargs):
-            return [{"payload": c} for c in self.data]
+            return [{"id": c["id"], "owner_id": OWNER, "version": 1, "payload": c} for c in self.data]
 
     client = Client()
     manager = SupabaseSessionManager(client, OWNER)
@@ -136,6 +144,37 @@ def test_erased_history_invalidates_other_device_snapshot_and_stale_save():
         manager.save_conversations([{"id": "old", "messages": []}])
     manager.synchronize_privacy()
     assert manager.load_conversations() == []
+
+
+@pytest.mark.parametrize("row_owner, payload_id", [(OTHER, "chat"), (OWNER, "different-chat")])
+def test_history_rejects_inconsistent_owner_or_conversation(row_owner, payload_id):
+    class Client:
+        def rpc(self, name):
+            return 0
+
+        def rows(self, table, **kwargs):
+            return [{"owner_id": row_owner, "id": "chat", "payload": {"id": payload_id, "messages": []}}]
+
+    manager = SupabaseSessionManager(Client(), OWNER)
+    with pytest.raises(AccountError):
+        manager.load_conversations()
+    with pytest.raises(AccountError):
+        manager.export_conversations()
+
+
+def test_versionless_payload_can_only_be_exported():
+    class Client:
+        def rpc(self, name):
+            assert name == "my_history_version"
+            return 0
+
+        def rows(self, *args, **kwargs):
+            return [{"owner_id": OWNER, "id": "old", "payload": {"id": "old", "messages": []}}]
+
+    manager = SupabaseSessionManager(Client(), OWNER)
+    assert manager.export_conversations() == [{"id": "old", "messages": []}]
+    with pytest.raises(AccountError, match="Phiên bản"):
+        manager.ensure_conversation()
 
 
 def test_feedback_review_uses_consent_version_and_server_rpc():
@@ -161,6 +200,9 @@ def test_admin_loader_scopes_columns_and_excludes_feedback_owner():
 
         def admin_permissions(self):
             return {"manage_admins": True, "configured": True}
+
+        def pending_feedback_count(self):
+            return 0
 
         def rows(self, table, **kwargs):
             selects[table] = kwargs.get("select", "*")

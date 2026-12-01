@@ -19,6 +19,25 @@ from rag.reranker import CrossEncoderReranker
 # 1. CrossEncoderReranker Unit Tests
 # ---------------------------------------------------------------------------
 class TestCrossEncoderReranker:
+    def test_hybrid_order_keeps_first_model_hit_and_preserves_real_scores(self):
+        from types import SimpleNamespace
+
+        ranker = CrossEncoderReranker(device="cpu", blend_hybrid_ranks=True)
+        ranker._initialized = True
+        order = "cefgdba"
+        raw = [float(7 - "abcdefg".index(key)) for key in order]
+        ranker._model = SimpleNamespace(predict=lambda *args, **kwargs: raw)
+        candidates = [dict(chunk_id=key, content=key, bm25_rank=i, dense_rank=i, score=1 / i)
+                      for i, key in enumerate(order, 1)]
+        hits = ranker.rerank("câu hỏi", candidates, top_k=3)
+        assert [hit["chunk_id"] for hit in hits[:2]] == ["a", "c"]
+        assert hits[1]["rerank_score"] == 5 and hits[1]["initial_score"] == 1
+        assert [hit["chunk_id"] for hit in candidates] == list(order)
+
+        for missing_rank in ("dense_rank", "bm25_rank"):
+            single_source = [{k: v for k, v in hit.items() if k != missing_rank} for hit in candidates]
+            assert [hit["chunk_id"] for hit in ranker.rerank("câu hỏi", single_source, top_k=3)] == list("abc")
+
     def test_empty_candidates_returns_empty(self):
         reranker = CrossEncoderReranker(enabled=False)
         res = reranker.rerank("thử việc", [])

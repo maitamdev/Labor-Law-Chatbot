@@ -5,13 +5,13 @@ rag/legal_calculator.py
 
 Deterministic calculation engine derived strictly from canonical legal provisions:
 1. Chế độ thai sản (Maternity Benefit):
-   - Điều 38, 39 Luật BHXH (58/VBHN-VPQH)
+   - Điều 58, 59 Luật BHXH (19/VBHN-VPQH)
 2. Chế độ ốm đau (Sickness Benefit):
-   - Điều 26, 28 Luật BHXH (58/VBHN-VPQH) & TT 12/2025/TT-BNV
+   - Điều 43, 45 Luật BHXH (19/VBHN-VPQH) & TT 12/2025/TT-BNV
 3. BHXH một lần (Lump-sum Social Insurance):
-   - Điều 70 Luật BHXH (58/VBHN-VPQH) & Điều 19 NĐ 158/2025/NĐ-CP
+   - Điều 70 Luật BHXH (19/VBHN-VPQH) & Điều 19 NĐ 158/2025/NĐ-CP
 4. Chế độ hưu trí (Pension Benefit):
-   - Điều 64, 65, 66 Luật BHXH (58/VBHN-VPQH) & Điều 169 Bộ luật Lao động
+   - Điều 64, 65, 66 Luật BHXH (19/VBHN-VPQH) & Điều 169 Bộ luật Lao động
 5. Bồi thường TNLĐ từ người sử dụng lao động (Employer Accident Compensation):
    - Điều 38, 39 Luật ATVSLĐ (84/2015/QH13) & Điều 3 06/VBHN-BNV (2026)
 6. Trợ cấp TNLĐ từ Quỹ bảo hiểm TNLĐ-BNN (Insurance Fund Accident Benefit):
@@ -19,12 +19,65 @@ Deterministic calculation engine derived strictly from canonical legal provision
 """
 from __future__ import annotations
 
+import math
 import re
+import unicodedata
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any, Dict, List, Optional
 
-# Current statutory reference base salary (mức tham chiếu / mức lương cơ sở hiện hành)
-CURRENT_REFERENCE_SALARY = 2_340_000  # VND
+from rag.calculation_inputs import (
+    already_paid_amount,
+    asks_allowance_wage_basis,
+    asks_formula_only,
+    event_date,
+    has_asserted_overtime,
+    has_regional_minimum_wage_phrase,
+    hourly_salary,
+    minimum_wage_units,
+    monthly_salary_explicit,
+    overtime_hours,
+    parse_daytime_overtime,
+    parse_is_night_overtime,
+    parse_minimum_wage_region,
+    parse_overtime_day_type,
+    parse_salary,
+    reference_salary_at,
+    standard_monthly_hours,
+    vietnam_today,
+)
+from rag.calculation_inputs import (
+    contribution_years as parse_contribution_years,
+)
+
+# Compatibility export only. Calculations resolve the rate at call/event time.
+CURRENT_REFERENCE_SALARY = reference_salary_at()
+
+
+def standard_pension_rate(contribution_years: float, is_female: bool) -> tuple[float, str, str]:
+    """Rate for an eligible worker, after statutory rounding of the contribution period."""
+    if is_female:
+        base_years = 15.0
+        base_rate = 0.45
+        rate = base_rate + max(0.0, contribution_years - base_years) * 0.02
+        rate = min(0.75, rate)
+        formula_id = "PENSION_FEMALE_STANDARD"
+        rate_desc = f"Lao động nữ: 15 năm đầu = 45% + {(contribution_years - 15) * 2:.1f}% ({contribution_years - 15:.1f} năm x 2%) = {rate * 100:.1f}% (tối đa 75%)"
+    else:
+        if contribution_years >= 20.0:
+            base_years = 20.0
+            base_rate = 0.45
+            rate = base_rate + max(0.0, contribution_years - base_years) * 0.02
+            rate = min(0.75, rate)
+            formula_id = "PENSION_MALE_STANDARD"
+            rate_desc = f"Lao động nam (>=20 năm): 20 năm đầu = 45% + {(contribution_years - 20) * 2:.1f}% ({contribution_years - 20:.1f} năm x 2%) = {rate * 100:.1f}% (tối đa 75%)"
+        else:
+            base_years = 15.0
+            base_rate = 0.40
+            rate = base_rate + (contribution_years - 15.0) * 0.01
+            formula_id = "PENSION_MALE_15_TO_20Y"
+            rate_desc = f"Lao động nam (15-20 năm): 15 năm đầu = 40% + {(contribution_years - 15) * 1:.2f}% ({contribution_years - 15:.1f} năm x 1%) = {rate * 100:.2f}%"
+    return rate, formula_id, rate_desc
 
 
 @dataclass
@@ -47,12 +100,12 @@ FORMULA_REGISTRY: Dict[str, FormulaMetadata] = {
     "SICKNESS_STANDARD_75": FormulaMetadata(
         formula_id="SICKNESS_STANDARD_75",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
-        article="Điều 28",
-        clause="Khoản 1",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
+        article="Điều 45",
+        clause="Khoản 2, Khoản 5",
         effective_from="2025-07-01",
         effective_to=None,
-        applicability_conditions="Nghỉ việc do ốm đau thông thường trong giới hạn ngày quy định tại Điều 26",
+        applicability_conditions="Nghỉ việc do ốm đau thông thường trong giới hạn ngày quy định tại Điều 43",
         required_inputs=["preceding_salary", "sick_days"],
         formula="Tổng tiền = (Tiền lương tháng đóng BHXH liền kề * 75% / 24) * Số ngày nghỉ",
         rounding_rule="Làm tròn đến hàng đơn vị VNĐ",
@@ -60,48 +113,48 @@ FORMULA_REGISTRY: Dict[str, FormulaMetadata] = {
     "SICKNESS_LONGTERM_65": FormulaMetadata(
         formula_id="SICKNESS_LONGTERM_65",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
-        article="Điều 28",
-        clause="Khoản 2 Điểm a",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
+        article="Điều 45",
+        clause="Khoản 3 Điểm a",
         effective_from="2025-07-01",
         effective_to=None,
-        applicability_conditions="Bệnh dài ngày điều trị quá 180 ngày và có thời gian đóng BHXH từ đủ 30 năm trở lên",
+        applicability_conditions="Bệnh dài ngày điều trị hết hạn mức ngày hưởng trong năm tại Điều 43 và có thời gian đóng BHXH từ đủ 30 năm trở lên",
         required_inputs=["preceding_salary", "sick_days", "contribution_years"],
-        formula="Tổng tiền = (Tiền lương tháng đóng BHXH liền kề * 65% / 24) * Số ngày nghỉ",
+        formula="Tổng tiền = tiền ngày trong hạn mức ở 75% + tiền ngày hưởng tiếp ở 65% (mỗi ngày chia 24)",
         rounding_rule="Làm tròn đến hàng đơn vị VNĐ",
     ),
     "SICKNESS_LONGTERM_55": FormulaMetadata(
         formula_id="SICKNESS_LONGTERM_55",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
-        article="Điều 28",
-        clause="Khoản 2 Điểm b",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
+        article="Điều 45",
+        clause="Khoản 3 Điểm b",
         effective_from="2025-07-01",
         effective_to=None,
-        applicability_conditions="Bệnh dài ngày điều trị quá 180 ngày và có thời gian đóng BHXH từ đủ 15 năm đến dưới 30 năm",
+        applicability_conditions="Bệnh dài ngày điều trị hết hạn mức ngày hưởng trong năm tại Điều 43 và có thời gian đóng BHXH từ đủ 15 năm đến dưới 30 năm",
         required_inputs=["preceding_salary", "sick_days", "contribution_years"],
-        formula="Tổng tiền = (Tiền lương tháng đóng BHXH liền kề * 55% / 24) * Số ngày nghỉ",
+        formula="Tổng tiền = tiền ngày trong hạn mức ở 75% + tiền ngày hưởng tiếp ở 55% (mỗi ngày chia 24)",
         rounding_rule="Làm tròn đến hàng đơn vị VNĐ",
     ),
     "SICKNESS_LONGTERM_50": FormulaMetadata(
         formula_id="SICKNESS_LONGTERM_50",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
-        article="Điều 28",
-        clause="Khoản 2 Điểm c",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
+        article="Điều 45",
+        clause="Khoản 3 Điểm c",
         effective_from="2025-07-01",
         effective_to=None,
-        applicability_conditions="Bệnh dài ngày điều trị quá 180 ngày và có thời gian đóng BHXH dưới 15 năm",
+        applicability_conditions="Bệnh dài ngày điều trị hết hạn mức ngày hưởng trong năm tại Điều 43 và có thời gian đóng BHXH dưới 15 năm",
         required_inputs=["preceding_salary", "sick_days", "contribution_years"],
-        formula="Tổng tiền = (Tiền lương tháng đóng BHXH liền kề * 50% / 24) * Số ngày nghỉ",
+        formula="Tổng tiền = tiền ngày trong hạn mức ở 75% + tiền ngày hưởng tiếp ở 50% (mỗi ngày chia 24)",
         rounding_rule="Làm tròn đến hàng đơn vị VNĐ",
     ),
     "SICKNESS_ARMED_FORCES_100": FormulaMetadata(
         formula_id="SICKNESS_ARMED_FORCES_100",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
-        article="Điều 28",
-        clause="Khoản 1",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
+        article="Điều 45",
+        clause="Khoản 4, Khoản 5",
         effective_from="2025-07-01",
         effective_to=None,
         applicability_conditions="Sĩ quan, quân nhân chuyên nghiệp, công an nhân dân thuộc diện hưởng 100% lương",
@@ -112,9 +165,9 @@ FORMULA_REGISTRY: Dict[str, FormulaMetadata] = {
     "MATERNITY_STANDARD": FormulaMetadata(
         formula_id="MATERNITY_STANDARD",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
-        article="Điều 38, 39",
-        clause="Khoản 1 Điều 39 & Điều 38",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
+        article="Điều 58, 59",
+        clause="Khoản 1 Điều 59 & Điều 58",
         effective_from="2025-07-01",
         effective_to=None,
         applicability_conditions="Lao động nữ sinh con đóng đủ từ 6 tháng BHXH trong 12 tháng trước sinh",
@@ -125,9 +178,9 @@ FORMULA_REGISTRY: Dict[str, FormulaMetadata] = {
     "MATERNITY_UNDER_6M": FormulaMetadata(
         formula_id="MATERNITY_UNDER_6M",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
-        article="Điều 39",
-        clause="Khoản 1 Điểm a",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
+        article="Điều 59",
+        clause="Khoản 1",
         effective_from="2025-07-01",
         effective_to=None,
         applicability_conditions="Người lao động đóng BHXH chưa đủ 6 tháng (thuộc trường hợp đặc thù theo quy định)",
@@ -138,12 +191,12 @@ FORMULA_REGISTRY: Dict[str, FormulaMetadata] = {
     "MATERNITY_PATERNITY": FormulaMetadata(
         formula_id="MATERNITY_PATERNITY",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
-        article="Điều 34, 39",
-        clause="Khoản 2 Điều 34 & Khoản 1 Điểm b Điều 39",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
+        article="Điều 53, 59",
+        clause="Khoản 2 Điều 53 & Khoản 2 Điều 59",
         effective_from="2025-07-01",
         effective_to=None,
-        applicability_conditions="Lao động nam có vợ sinh con đang tham gia BHXH (nghỉ 5/7/10/14 ngày trong vòng 30 ngày)",
+        applicability_conditions="Lao động nam đang tham gia BHXH có vợ sinh con; lần nghỉ cuối bắt đầu trong 60 ngày kể từ ngày sinh (Điều 53 khoản 3)",
         required_inputs=["avg_salary_6m", "paternity_days"],
         formula="Trợ cấp thai sản nam = (Lương BQ 6 tháng / 24) * Số ngày nghỉ",
         rounding_rule="Làm tròn đến hàng đơn vị VNĐ",
@@ -151,8 +204,8 @@ FORMULA_REGISTRY: Dict[str, FormulaMetadata] = {
     "LUMP_SUM_BHXH_STANDARD": FormulaMetadata(
         formula_id="LUMP_SUM_BHXH_STANDARD",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH & NĐ 158/2025/NĐ-CP",
-        article="Điều 70 58/VBHN-VPQH & Điều 19 NĐ 158",
+        legal_source="19/VBHN-VPQH & NĐ 158/2025/NĐ-CP",
+        article="Điều 70 19/VBHN-VPQH & Điều 19 NĐ 158",
         clause="Khoản 2 Điều 70",
         effective_from="2025-07-01",
         effective_to=None,
@@ -164,7 +217,7 @@ FORMULA_REGISTRY: Dict[str, FormulaMetadata] = {
     "PENSION_FEMALE_STANDARD": FormulaMetadata(
         formula_id="PENSION_FEMALE_STANDARD",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
         article="Điều 64, Điều 66",
         clause="Khoản 1 Điểm a Điều 66",
         effective_from="2025-07-01",
@@ -177,7 +230,7 @@ FORMULA_REGISTRY: Dict[str, FormulaMetadata] = {
     "PENSION_MALE_STANDARD": FormulaMetadata(
         formula_id="PENSION_MALE_STANDARD",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
         article="Điều 64, Điều 66",
         clause="Khoản 1 Điểm b Điều 66",
         effective_from="2025-07-01",
@@ -190,27 +243,27 @@ FORMULA_REGISTRY: Dict[str, FormulaMetadata] = {
     "PENSION_MALE_15_TO_20Y": FormulaMetadata(
         formula_id="PENSION_MALE_15_TO_20Y",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
         article="Điều 64, Điều 66",
         clause="Khoản 1 Điểm b Điều 66",
         effective_from="2025-07-01",
         effective_to=None,
         applicability_conditions="Lao động nam đủ tuổi Điều 169 BLLĐ và có từ đủ 15 năm đến dưới 20 năm đóng BHXH",
         required_inputs=["avg_salary", "contribution_years"],
-        formula="Tỷ lệ = 40% (15 năm đầu) + 2.25% * (số năm - 15). Lương hưu = Tỷ lệ * Lương BQ",
+        formula="Tỷ lệ = 40% (15 năm đầu) + 1% * (số năm - 15). Lương hưu = Tỷ lệ * Lương BQ",
         rounding_rule="Tỷ lệ phần trăm làm tròn 2 chữ số thập phân",
     ),
     "PENSION_EARLY_IMPAIRMENT": FormulaMetadata(
         formula_id="PENSION_EARLY_IMPAIRMENT",
         domain="SOCIAL_INSURANCE",
-        legal_source="58/VBHN-VPQH (Luật BHXH)",
+        legal_source="19/VBHN-VPQH (Luật BHXH)",
         article="Điều 65, Điều 66",
-        clause="Khoản 2 Điều 66",
+        clause="Khoản 3 Điều 66",
         effective_from="2025-07-01",
         effective_to=None,
         applicability_conditions="Nghỉ hưu trước tuổi do suy giảm KNLĐ từ 61% trở lên, có đủ từ 20 năm đóng BHXH",
         required_inputs=["avg_salary", "contribution_years", "years_early"],
-        formula="Tỷ lệ sau giảm = Tỷ lệ chuẩn - (2% * số năm nghỉ sớm). Lẻ đến 6 tháng giảm 1%, trên 6 tháng không giảm",
+        formula="Giảm 2% mỗi năm nghỉ sớm; lẻ dưới 6 tháng không giảm, từ đủ 6 đến dưới 12 tháng giảm 1%",
         rounding_rule="Giảm 2%/năm",
     ),
     "EMPLOYER_ACCIDENT_5_TO_10": FormulaMetadata(
@@ -256,8 +309,8 @@ FORMULA_REGISTRY: Dict[str, FormulaMetadata] = {
         formula_id="EMPLOYER_ACCIDENT_FAULT",
         domain="OCCUPATIONAL_SAFETY",
         legal_source="Luật ATVSLĐ 84/2015 & VBHN 06/BNV",
-        article="Điều 39",
-        clause="Khoản 1",
+        article="Điều 38",
+        clause="Khoản 5",
         effective_from="2016-07-01",
         effective_to=None,
         applicability_conditions="TNLĐ xảy ra hoàn toàn do lỗi của chính người lao động",
@@ -317,6 +370,25 @@ class BenefitCalculator:
     def get_formula_metadata(cls, formula_id: str) -> Optional[FormulaMetadata]:
         return FORMULA_REGISTRY.get(formula_id)
 
+    @staticmethod
+    def _invalid_inputs(benefit_type: str, **fields) -> Optional[CalculationResult]:
+        """Reject non-finite, negative, non-numeric and out-of-range inputs."""
+        invalid = []
+        for name, (value, minimum, maximum, integer) in fields.items():
+            if value is None:
+                continue  # Required inputs are checked by the individual formula.
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value < minimum or value > maximum
+                    or (integer and value != int(value))):
+                invalid.append(name)
+        if not invalid:
+            return None
+        return CalculationResult(
+            benefit_type=benefit_type, total_amount=0.0, formula_description="Chưa thực hiện phép tính",
+            legal_basis="", variables={}, needs_clarification=True, missing_fields=invalid,
+            explanation="Dữ liệu tính chưa hợp lệ. Cần số tiền dương, thời gian không âm và tỷ lệ suy giảm từ 0 đến 100%; vui lòng kiểm tra lại dữ kiện.",
+        )
+
     # --------------------------------------------------------------------------
     # 1. CHẾ ĐỘ ỐM ĐAU (SICKNESS BENEFIT)
     # --------------------------------------------------------------------------
@@ -328,98 +400,76 @@ class BenefitCalculator:
         is_long_term: bool = False,
         contribution_years: Optional[float] = None,
         is_armed_forces: bool = False,
-        condition_type: str = "normal",  # "normal", "hazardous", "heavy_hazardous"
+        condition_type: str = "normal",
+        sick_days_used: int = 0,
     ) -> CalculationResult:
+        """Current Articles 43/45: annual allowance, then long-term continuation.
+
+        Days are working days in the same calendar year. The 2014 law's
+        180-day threshold does not apply to the current corpus.
         """
-        Tính chế độ ốm đau theo Điều 26, Điều 28 Luật BHXH (58/VBHN-VPQH) & TT 12/2025/TT-BNV.
-        Branching:
-        - Sĩ quan, quân đội: 100%
-        - Ốm đau thông thường / dài ngày trong 180 ngày đầu: 75%
-        - Ốm đau dài ngày quá 180 ngày:
-          * Đóng BHXH >= 30 năm: 65%
-          * Đóng BHXH 15 đến < 30 năm: 55%
-          * Đóng BHXH < 15 năm: 50%
-        - Mức ngày = (Tiền lương tháng * Tỷ lệ) / 24 ngày.
-        """
-        missing: List[str] = []
+        invalid = cls._invalid_inputs("SICKNESS", preceding_salary=(preceding_salary, 1, 1e15, False),
+                                      sick_days=(sick_days, 0.5, 366, False),
+                                      sick_days_used=(sick_days_used, 0, 366, False),
+                                      contribution_years=(contribution_years, 0, 100, False))
+        if invalid:
+            return invalid
+        missing = []
         if preceding_salary is None or preceding_salary <= 0:
             missing.append("preceding_salary")
         if sick_days is None or sick_days <= 0:
             missing.append("sick_days")
-
-        if is_long_term and sick_days is not None and sick_days > 180 and contribution_years is None:
+        if not is_armed_forces and contribution_years is None and (is_long_term or (sick_days or 0) + sick_days_used > 30):
             missing.append("contribution_years")
-
         if missing:
             return CalculationResult(
-                benefit_type="SICKNESS",
-                total_amount=0.0,
-                formula_id="SICKNESS_STANDARD_75",
-                formula_description="Trợ cấp ốm đau = (Tiền lương tháng liền kề * Tỷ lệ hưởng / 24) * Số ngày nghỉ",
-                legal_basis="Điều 26, Điều 28 Văn bản hợp nhất 58/VBHN-VPQH & Thông tư 12/2025/TT-BNV",
+                benefit_type="SICKNESS", total_amount=0.0, formula_id="SICKNESS_STANDARD_75",
+                formula_description="Tính riêng ngày trong hạn mức và ngày hưởng tiếp khi mắc bệnh dài ngày",
+                legal_basis="Điều 43, Điều 45 Luật BHXH (19/VBHN-VPQH)",
                 variables={"is_long_term": is_long_term, "is_armed_forces": is_armed_forces},
-                needs_clarification=True,
-                missing_fields=missing,
-                explanation="Cần cung cấp mức tiền lương đóng BHXH tháng liền kề, số ngày nghỉ và thời gian đóng BHXH (nếu mắc bệnh dài ngày quá 180 ngày).",
+                needs_clarification=True, missing_fields=missing,
+                explanation="Cần tiền lương đóng BHXH, số ngày làm việc nghỉ ốm và số năm đóng BHXH để xác định hạn mức hưởng trong năm.",
             )
-
-        # -- Type narrowing for Pyright (guaranteed non-None after missing-field guard) --
-        assert preceding_salary is not None
-        assert sick_days is not None
-
-        # Determine rate
-        if is_armed_forces:
-            rate = 1.0
-            formula_id = "SICKNESS_ARMED_FORCES_100"
-            rate_desc = "100% mức tiền lương tháng đóng BHXH của tháng liền kề (Lực lượng vũ trang - Khoản 1 Điều 28)"
-        elif not is_long_term or sick_days <= 180:
-            rate = 0.75
-            formula_id = "SICKNESS_STANDARD_75"
-            rate_desc = "75% mức tiền lương tháng đóng BHXH của tháng liền kề (Khoản 1 Điều 28)"
-        else:
-            # Long term sickness exceeding 180 days (Khoản 2 Điều 28)
-            _cy = contribution_years if contribution_years is not None else 0.0
-            if _cy >= 30.0:
-                rate = 0.65
-                formula_id = "SICKNESS_LONGTERM_65"
-                rate_desc = "65% mức tiền lương (Bệnh dài ngày quá 180 ngày, đóng BHXH >= 30 năm - Điểm a Khoản 2 Điều 28)"
-            elif _cy >= 15.0:
-                rate = 0.55
-                formula_id = "SICKNESS_LONGTERM_55"
-                rate_desc = "55% mức tiền lương (Bệnh dài ngày quá 180 ngày, đóng BHXH từ 15 đến dưới 30 năm - Điểm b Khoản 2 Điều 28)"
-            else:
-                rate = 0.50
-                formula_id = "SICKNESS_LONGTERM_50"
-                rate_desc = "50% mức tiền lương (Bệnh dài ngày quá 180 ngày, đóng BHXH dưới 15 năm - Điểm c Khoản 2 Điều 28)"
-
-        daily_benefit = (preceding_salary * rate) / 24.0
-        total = round(daily_benefit * sick_days, 2)
-
+        assert preceding_salary is not None and sick_days is not None
+        years = contribution_years or 0.0
+        annual_limit = 60 if years >= 30 else 40 if years >= 15 else 30
+        if condition_type in {"hazardous", "heavy_hazardous"}:
+            annual_limit += 10
+        available = max(0, annual_limit - max(0, sick_days_used))
+        standard_days = sick_days if is_armed_forces else min(sick_days, available)
+        continued_days = max(0, sick_days - standard_days) if is_long_term and not is_armed_forces else 0
+        standard_rate = 1.0 if is_armed_forces else 0.75
+        continued_rate = 0.65 if years >= 30 else 0.55 if years >= 15 else 0.50
+        formula_id = (f"SICKNESS_LONGTERM_{round(continued_rate * 100)}" if continued_days
+                      else "SICKNESS_ARMED_FORCES_100" if is_armed_forces else "SICKNESS_STANDARD_75")
+        standard_amount = preceding_salary * standard_rate / 24 * standard_days
+        continued_amount = preceding_salary * continued_rate / 24 * continued_days
+        total = round(standard_amount + continued_amount, 2)
+        rate = continued_rate if continued_days else standard_rate
         breakdown = [
-            f"1. Mức lương tháng liền kề trước khi nghỉ: {preceding_salary:,.0f} VNĐ",
-            f"2. Tỷ lệ hưởng áp dụng: {rate_desc}",
-            f"3. Mức hưởng 01 ngày làm việc: ({preceding_salary:,.0f} x {rate * 100:.0f}%) / 24 = {daily_benefit:,.0f} VNĐ/ngày",
-            f"4. Tổng số tiền hưởng cho {sick_days} ngày nghỉ: {daily_benefit:,.0f} x {sick_days} = {total:,.0f} VNĐ",
+            f"1. Tiền lương làm căn cứ đóng BHXH: {preceding_salary:,.0f} VNĐ/tháng.",
+            f"2. Tiền hưởng cho {standard_days} ngày trong hạn mức = "
+            f"{preceding_salary:,.0f} × {standard_rate:.0%} / 24 × {standard_days} = {standard_amount:,.0f} VNĐ.",
         ]
-
+        if not is_armed_forces and contribution_years is not None:
+            breakdown.append(f"3. Hạn mức trong năm: {annual_limit} ngày làm việc; đã sử dụng trước đợt này: {sick_days_used} ngày.")
+        if continued_days:
+            breakdown.append(f"4. Bệnh dài ngày hưởng tiếp: {continued_days} ngày × {preceding_salary:,.0f} × {continued_rate:.0%} / 24 = {continued_amount:,.0f} VNĐ.")
+        unpaid_days = sick_days - standard_days - continued_days
+        if unpaid_days:
+            breakdown.append(f"Có {unpaid_days} ngày vượt hạn mức; chưa có căn cứ xác định thuộc bệnh dài ngày để tính hưởng tiếp.")
         return CalculationResult(
-            benefit_type="SICKNESS",
-            total_amount=total,
-            formula_id=formula_id,
-            formula_description=f"Mức hưởng = (Lương đóng BHXH tháng liền kề x {rate * 100:.0f}% / 24 ngày) x {sick_days} ngày",
-            legal_basis="Điều 28 Văn bản hợp nhất 58/VBHN-VPQH & Điều 6 Thông tư 12/2025/TT-BNV",
-            variables={
-                "preceding_salary": preceding_salary,
-                "sick_days": sick_days,
-                "rate": rate,
-                "daily_benefit": daily_benefit,
-                "is_long_term": is_long_term,
-                "contribution_years": contribution_years,
-                "is_armed_forces": is_armed_forces,
-            },
-            breakdown=breakdown,
-            needs_clarification=False,
-            explanation=f"Người lao động được cơ quan BHXH chi trả chế độ ốm đau tổng cộng {total:,.0f} VNĐ.",
+            benefit_type="SICKNESS", total_amount=total, formula_id=formula_id,
+            formula_description=f"Tổng = (lương × {standard_rate:.0%} × {standard_days} ngày + lương × {continued_rate:.0%} × {continued_days} ngày hưởng tiếp) / 24",
+            legal_basis="Điều 43 và các khoản 2, 3, 4, 5 Điều 45 Luật BHXH (19/VBHN-VPQH)",
+            variables={"preceding_salary": preceding_salary, "sick_days": sick_days, "rate": rate,
+                       "daily_benefit": preceding_salary * rate / 24, "is_long_term": is_long_term,
+                       "contribution_years": contribution_years, "is_armed_forces": is_armed_forces,
+                       "annual_limit": annual_limit, "standard_days": standard_days,
+                       "continued_days": continued_days, "sick_days_used": sick_days_used,
+                       "condition_type": condition_type},
+            breakdown=breakdown, needs_clarification=False,
+            explanation=f"Tiền trợ cấp ốm đau cho số ngày làm việc đủ điều kiện trong đợt này là {total:,.0f} VNĐ. Kết quả tính theo số ngày đã nghỉ trong năm và điều kiện làm việc nêu trên.",
         )
 
     # --------------------------------------------------------------------------
@@ -435,11 +485,15 @@ class BenefitCalculator:
         is_paternity: bool = False,
         paternity_case: str = "normal",  # "normal" (5d), "surgery" (7d), "twins" (10d), "twins_surgery" (14d)
         paternity_days: Optional[int] = None,
-        reference_salary: float = CURRENT_REFERENCE_SALARY,
-        is_special_condition: bool = False,  # dưỡng thai chỉ cần 3m trong 12m
+        reference_salary: Optional[float] = None,
+        is_special_condition: bool = False,
+        total_contribution_months: Optional[int] = None,
+        benefit_date: date | str | None = None,
+        is_second_child: bool = False,
+        previous_child_alive: bool | None = None,
     ) -> CalculationResult:
         """
-        Tính chế độ thai sản theo Điều 31, 34, 38, 39 Luật BHXH (58/VBHN-VPQH).
+        Tính chế độ thai sản theo Điều 50, 53, 58, 59 Luật BHXH (19/VBHN-VPQH).
         Branches:
         - Lao động nữ sinh con: 100% * lương BQ 6 tháng * số tháng nghỉ (sinh 1: 6 tháng, sinh đôi: 7 tháng...)
         - Trợ cấp một lần khi sinh con: 2 lần mức tham chiếu / mỗi con.
@@ -451,9 +505,39 @@ class BenefitCalculator:
           * Sinh đôi sinh mổ: 14 ngày
           * Tiền hưởng = (Lương BQ 6 tháng / 24) * số ngày nghỉ.
         """
+        try:
+            effective_date = date.fromisoformat(benefit_date) if isinstance(benefit_date, str) else benefit_date or vietnam_today()
+        except (ValueError, TypeError):
+            return CalculationResult("MATERNITY", 0, "Chưa xác định ngày sinh", "Điều 53 Luật BHXH", {},
+                                     needs_clarification=True, missing_fields=["benefit_date"],
+                                     explanation="Cần ngày sinh hợp lệ để xác định quy định và mức tham chiếu áp dụng.")
+        is_second_child = is_second_child or paternity_case == "second_child"
+        second_child_policy = is_second_child and effective_date >= date(2026, 7, 1)
+        if second_child_policy and previous_child_alive is None:
+            return CalculationResult("MATERNITY_PATERNITY" if is_paternity else "MATERNITY", 0,
+                                     "Xác định điều kiện sinh con thứ hai", "Điều 29 Luật Dân số 113/2025/QH15; khoản 1 Điều 2 Nghị định 168/2026/NĐ-CP", {},
+                                     needs_clarification=True, missing_fields=["previous_child_alive"],
+                                     explanation="Từ 01/07/2026, sinh con thứ hai có chế độ nghỉ 7 tháng cho mẹ, 10 ngày làm việc cho cha. Cần xác nhận: tại thời điểm sinh lần này, người mẹ có một con đẻ còn sống hay không?")
+        second_child_policy = second_child_policy and previous_child_alive is True
+        if reference_salary is None:
+            reference_salary = reference_salary_at(benefit_date)
+        invalid = cls._invalid_inputs("MATERNITY", avg_salary_6m=(avg_salary_6m, 1, 1e15, False),
+                                      children_count=(children_count, 1, 20, True),
+                                      contribution_months_in_12m=(contribution_months_in_12m, 0, 12, True),
+                                      total_contribution_months=(total_contribution_months, 0, 1200, True),
+                                      leave_months=(leave_months, 0.01, 36, False),
+                                      paternity_days=(paternity_days, 1, 100, True),
+                                      reference_salary=(reference_salary, 1, 1e15, False))
+        if invalid:
+            return invalid
         missing: List[str] = []
         if avg_salary_6m is None or avg_salary_6m <= 0:
             missing.append("avg_salary_6m")
+        if reference_salary is None and not is_paternity:
+            missing.append("reference_salary")
+        if (is_special_condition and not is_paternity and contribution_months_in_12m is not None
+                and 3 <= contribution_months_in_12m < 6 and total_contribution_months is None):
+            missing.append("total_contribution_months")
 
         if missing:
             return CalculationResult(
@@ -461,29 +545,29 @@ class BenefitCalculator:
                 total_amount=0.0,
                 formula_id="MATERNITY_STANDARD",
                 formula_description="Trợ cấp thai sản = (Lương bình quân * Thời gian nghỉ) + Trợ cấp 1 lần (nếu có)",
-                legal_basis="Điều 38, Điều 39 Văn bản hợp nhất 58/VBHN-VPQH",
+                legal_basis="Điều 58, Điều 59 Văn bản hợp nhất 19/VBHN-VPQH",
                 variables={"is_paternity": is_paternity, "children_count": children_count},
                 needs_clarification=True,
                 missing_fields=missing,
-                explanation="Cần cung cấp mức bình quân tiền lương tháng đóng BHXH của 6 tháng liền kề trước khi nghỉ việc để tính chế độ.",
+                explanation="Cần mức bình quân tiền lương đóng BHXH để tính tiền hưởng; nếu nghỉ dưỡng thai và chỉ đóng 3–5 tháng trong 12 tháng trước sinh, cần thêm tổng thời gian đã đóng BHXH để kiểm tra điều kiện từ đủ 12 tháng.",
             )
 
         # -- Type narrowing for Pyright --
         assert avg_salary_6m is not None
 
-        # Gate check: contribution threshold (Điều 31)
+        # Gate check: contribution threshold (Điều 50)
         if contribution_months_in_12m is not None:
-            min_required = 3 if is_special_condition else 6
+            min_required = 3 if is_special_condition and (total_contribution_months or 0) >= 12 else 6
             if contribution_months_in_12m < min_required and not is_paternity:
                 return CalculationResult(
                     benefit_type="MATERNITY",
                     total_amount=0.0,
                     formula_id="MATERNITY_STANDARD",
-                    formula_description="Điều kiện: Đóng BHXH từ đủ 6 tháng trở lên trong 12 tháng trước khi sinh (Điều 31)",
-                    legal_basis="Khoản 2 Điều 31 Văn bản hợp nhất 58/VBHN-VPQH",
+                    formula_description="Điều kiện: Đóng BHXH từ đủ 6 tháng trở lên trong 12 tháng trước khi sinh (Điều 50)",
+                    legal_basis="Khoản 2 Điều 50 Văn bản hợp nhất 19/VBHN-VPQH",
                     variables={"contribution_months_in_12m": contribution_months_in_12m, "min_required": min_required},
                     is_eligible=False,
-                    ineligibility_reason=f"Người lao động chỉ đóng {contribution_months_in_12m} tháng, chưa đủ điều kiện tối thiểu {min_required} tháng trong 12 tháng trước khi sinh theo quy định tại Điều 31 Luật BHXH.",
+                    ineligibility_reason=f"Người lao động chỉ đóng {contribution_months_in_12m} tháng, chưa đủ điều kiện tối thiểu {min_required} tháng trong 12 tháng trước khi sinh theo quy định tại Điều 50 Luật BHXH.",
                     needs_clarification=False,
                     explanation=f"Chưa đủ điều kiện hưởng chế độ thai sản khi sinh con do đóng chưa đủ {min_required} tháng BHXH trong 12 tháng trước sinh.",
                 )
@@ -497,36 +581,62 @@ class BenefitCalculator:
                 "sinh_mo": 7,
                 "under_32w": 7,
                 "twins": 10,
+                "second_child": 10 if second_child_policy else 5,
                 "twins_surgery": 14,
                 "twins_c_section": 14,
                 "sinh_doi_mo": 14,
             }
+            if paternity_case not in days_map:
+                return CalculationResult("MATERNITY_PATERNITY", 0.0, "Chưa xác định trường hợp sinh", "Điều 53 Luật BHXH", {},
+                                         needs_clarification=True, missing_fields=["paternity_case"],
+                                         explanation="Cần xác định sinh thường, phẫu thuật, dưới 32 tuần và số con trong lần sinh này.")
+            maximum_days = days_map[paternity_case]
+            if second_child_policy:
+                maximum_days = max(10, maximum_days)
+            if children_count >= 2:
+                surgery = paternity_case in {"surgery", "c_section", "sinh_mo", "twins_surgery", "twins_c_section", "sinh_doi_mo"}
+                maximum_days = (14 if surgery else 10) + (children_count - 2) * 3
             if paternity_days is None:
-                paternity_days = days_map.get(paternity_case, 5)
-                if children_count > 2 and "twins" in paternity_case:
-                    paternity_days += (children_count - 2) * 3
+                paternity_days = maximum_days
+            elif paternity_days > maximum_days:
+                return CalculationResult("MATERNITY_PATERNITY", 0.0, "Số ngày nghỉ vượt giới hạn", "Điều 53 Luật BHXH", {},
+                                         needs_clarification=True, missing_fields=["paternity_days"],
+                                         explanation=f"Trường hợp đã khai báo được nghỉ tối đa {maximum_days} ngày làm việc; cần kiểm tra lại số ngày hoặc trường hợp sinh.")
 
             daily_rate = avg_salary_6m / 24.0
             total = round(daily_rate * paternity_days, 2)
+            case_label = {
+                "normal": "sinh thường", "surgery": "phẫu thuật", "c_section": "phẫu thuật", "sinh_mo": "phẫu thuật",
+                "under_32w": "sinh dưới 32 tuần", "twins": "sinh nhiều con", "second_child": "sinh con thứ hai",
+                "twins_surgery": "sinh nhiều con phải phẫu thuật", "twins_c_section": "sinh nhiều con phải phẫu thuật",
+                "sinh_doi_mo": "sinh nhiều con phải phẫu thuật",
+            }[paternity_case]
 
             breakdown = [
-                "1. Chế độ thai sản của lao động nam khi vợ sinh con (Khoản 2 Điều 34)",
-                f"2. Số ngày nghỉ được hưởng theo quy định: {paternity_days} ngày làm việc (trường hợp: {paternity_case})",
+                "1. Chế độ thai sản của lao động nam khi vợ sinh con (Khoản 2 Điều 53)",
+                f"2. Số ngày nghỉ được hưởng theo quy định: {paternity_days} ngày làm việc (trường hợp: {case_label})",
                 f"3. Mức hưởng 01 ngày làm việc: {avg_salary_6m:,.0f} / 24 = {daily_rate:,.0f} VNĐ/ngày",
                 f"-> Tổng mức hưởng trợ cấp thai sản của chồng: {daily_rate:,.0f} x {paternity_days} = {total:,.0f} VNĐ",
+                "Ngày bắt đầu nghỉ của lần cuối phải trong 60 ngày kể từ ngày vợ sinh con (khoản 3 Điều 53).",
             ]
+            if is_second_child:
+                breakdown.append("Áp dụng chế độ sinh con thứ hai từ 01/07/2026: đã xác nhận người mẹ có một con đẻ còn sống tại thời điểm sinh, theo khoản 1 Điều 2 Nghị định 168/2026/NĐ-CP."
+                                 if second_child_policy else "Không áp dụng chế độ tăng thời gian nghỉ khi sinh con thứ hai: ngày sinh trước 01/07/2026 hoặc không có một con đẻ còn sống tại thời điểm sinh.")
 
             return CalculationResult(
                 benefit_type="MATERNITY_PATERNITY",
                 total_amount=total,
                 formula_id="MATERNITY_PATERNITY",
                 formula_description="Trợ cấp thai sản cho nam = (Lương BQ 6 tháng / 24) * Số ngày nghỉ",
-                legal_basis="Điều 34 Khoản 2 & Điều 39 Khoản 1 Điểm b Văn bản hợp nhất 58/VBHN-VPQH",
+                legal_basis="Điều 53 Khoản 2 & Điều 59 Khoản 2 Văn bản hợp nhất 19/VBHN-VPQH",
                 variables={
                     "avg_salary_6m": avg_salary_6m,
                     "paternity_days": paternity_days,
                     "paternity_case": paternity_case,
                     "daily_rate": daily_rate,
+                    "is_second_child": is_second_child,
+                    "previous_child_alive": previous_child_alive,
+                    "reference_date": effective_date.isoformat(),
                 },
                 breakdown=breakdown,
                 needs_clarification=False,
@@ -535,30 +645,34 @@ class BenefitCalculator:
 
         # Standard female leave branch
         if leave_months is None:
-            # 6 months for 1 child, + 1 month per additional child (Khoản 1 Điều 34)
-            leave_months = 6.0 + max(0, children_count - 1) * 1.0
+            # 6 months for 1 child, + 1 month per additional child (Khoản 1 Điều 53)
+            leave_months = (7.0 if second_child_policy else 6.0) + max(0, children_count - 1) * 1.0
 
+        assert reference_salary is not None
         monthly_benefit = avg_salary_6m * leave_months
         lump_sum_allowance = 2.0 * reference_salary * children_count
         total = monthly_benefit + lump_sum_allowance
 
         breakdown = [
-            f"1. Trợ cấp thai sản hàng tháng ({leave_months} tháng): {avg_salary_6m:,.0f} x {leave_months} = {monthly_benefit:,.0f} VNĐ (Khoản 1 Điều 39)",
-            f"2. Trợ cấp một lần khi sinh con ({children_count} con): 2.0 x {reference_salary:,.0f} x {children_count} = {lump_sum_allowance:,.0f} VNĐ (Điều 38)",
+            f"1. Trợ cấp thai sản hàng tháng ({leave_months} tháng): {avg_salary_6m:,.0f} x {leave_months} = {monthly_benefit:,.0f} VNĐ (Khoản 1 Điều 59)",
+            f"2. Trợ cấp một lần khi sinh con ({children_count} con): 2.0 x {reference_salary:,.0f} x {children_count} = {lump_sum_allowance:,.0f} VNĐ (Điều 58)",
             f"-> Tổng số tiền chế độ thai sản nhận được: {total:,.0f} VNĐ",
         ]
+        if second_child_policy:
+            breakdown.insert(0, "Sinh con thứ hai khi có một con đẻ còn sống: 7 tháng và thêm thời gian nếu sinh nhiều con theo Điều 29 Luật Dân số 113/2025/QH15, khoản 1 Điều 2 Nghị định 168/2026/NĐ-CP, áp dụng từ 01/07/2026.")
 
         return CalculationResult(
             benefit_type="MATERNITY",
             total_amount=total,
             formula_id="MATERNITY_STANDARD",
             formula_description="Mức hưởng = (100% lương BQ 6 tháng x số tháng nghỉ) + (2.0 x mức tham chiếu x số con)",
-            legal_basis="Điều 38, Điều 39 Văn bản hợp nhất 58/VBHN-VPQH",
+            legal_basis="Điều 58, Điều 59 Văn bản hợp nhất 19/VBHN-VPQH",
             variables={
                 "avg_salary_6m": avg_salary_6m,
                 "leave_months": leave_months,
                 "children_count": children_count,
                 "reference_salary": reference_salary,
+                "reference_date": str(benefit_date or vietnam_today()),
                 "monthly_benefit": monthly_benefit,
                 "lump_sum_allowance": lump_sum_allowance,
             },
@@ -583,7 +697,7 @@ class BenefitCalculator:
         avg_salary_all: Optional[float] = None,
     ) -> CalculationResult:
         """
-        Tính BHXH một lần theo Điều 70 Luật BHXH (58/VBHN-VPQH) & Điều 19 NĐ 158/2025/NĐ-CP.
+        Tính BHXH một lần theo Điều 70 Luật BHXH (19/VBHN-VPQH) & Điều 19 NĐ 158/2025/NĐ-CP.
         Rounding rules:
         - Tháng lẻ 1 đến 6 tháng = 0.5 năm; 7 đến 11 tháng = 1.0 năm.
         - Trước 2014: 1.5 tháng mức BQ / năm.
@@ -591,6 +705,13 @@ class BenefitCalculator:
         - Đóng dưới 1 năm: tính bằng số tiền đã đóng, tối đa bằng 2 tháng mức bình quân.
         """
         effective_salary = avg_salary if avg_salary is not None else avg_salary_all
+        invalid = cls._invalid_inputs("LUMP_SUM_BHXH", avg_salary=(effective_salary, 1, 1e15, False),
+                                      years_before_2014=(years_before_2014, 0, 100, False),
+                                      years_from_2014=(years_from_2014, 0, 100, False),
+                                      months_before_2014=(months_before_2014, 0, 11, True),
+                                      months_from_2014=(months_from_2014, 0, 11, True))
+        if invalid:
+            return invalid
 
         # Check eligibility gate
         if not is_eligible:
@@ -599,8 +720,8 @@ class BenefitCalculator:
                 benefit_type="LUMP_SUM_BHXH",
                 total_amount=0.0,
                 formula_id="LUMP_SUM_BHXH_STANDARD",
-                formula_description="Điều kiện rút BHXH một lần: Khoản 1 Điều 70 58/VBHN-VPQH",
-                legal_basis="Điều 70 Văn bản hợp nhất 58/VBHN-VPQH & Nghị định 158/2025/NĐ-CP",
+                formula_description="Điều kiện rút BHXH một lần: Khoản 1 Điều 70 19/VBHN-VPQH",
+                legal_basis="Điều 70 Văn bản hợp nhất 19/VBHN-VPQH & Nghị định 158/2025/NĐ-CP",
                 variables={"is_eligible": False},
                 is_eligible=False,
                 ineligibility_reason=reason,
@@ -614,36 +735,35 @@ class BenefitCalculator:
                 total_amount=0.0,
                 formula_id="LUMP_SUM_BHXH_STANDARD",
                 formula_description="BHXH một lần = Lương bình quân * (1.5 * năm trước 2014 + 2.0 * năm từ 2014)",
-                legal_basis="Điều 70 Văn bản hợp nhất 58/VBHN-VPQH & Điều 19 Nghị định 158/2025/NĐ-CP",
+                legal_basis="Điều 70 Văn bản hợp nhất 19/VBHN-VPQH & Điều 19 Nghị định 158/2025/NĐ-CP",
                 variables={"years_before_2014": years_before_2014, "years_from_2014": years_from_2014},
                 needs_clarification=True,
                 missing_fields=["avg_salary"],
                 explanation="Cần cung cấp mức bình quân tiền lương tháng đóng BHXH của toàn bộ quá trình đóng để tính chính xác số tiền BHXH một lần.",
             )
 
-        # Handle month fraction rounding (Khoản 2 Điều 19 NĐ 158/2025/NĐ-CP)
-        tot_years_before = years_before_2014
-        tot_years_from = years_from_2014
-
-        # Convert months if passed
-        extra_months = months_before_2014 + months_from_2014
-        if extra_months > 0:
-            if 1 <= extra_months <= 6:
-                tot_years_from += 0.5
-            elif extra_months >= 7:
-                tot_years_from += 1.0
-
-        total_years = tot_years_before + tot_years_from
+        before_months = round(years_before_2014 * 12) + months_before_2014
+        after_months = round(years_from_2014 * 12) + months_from_2014
+        actual_months = before_months + after_months
+        if actual_months == 0:
+            return CalculationResult("LUMP_SUM_BHXH", 0.0, "Chưa đủ dữ kiện thời gian đóng", "Điều 70 Luật BHXH", {},
+                                     needs_clarification=True, missing_fields=["contribution_months"],
+                                     explanation="Cần tổng số tháng/năm đã đóng BHXH, tách thời gian trước và từ năm 2014.")
+        # Carry pre-2014 remainder to the later period, retaining whole years
+        # when the two remainders together exceed twelve months.
+        tot_years_before, remainder_before = divmod(before_months, 12)
+        tot_years_from, extra_months = divmod(after_months + remainder_before, 12)
+        tot_years_from += 0.5 if 1 <= extra_months <= 6 else 1.0 if extra_months >= 7 else 0.0
 
         # Under 1 year contribution rule (Điểm c Khoản 2 Điều 70)
-        if 0 < total_years < 1.0:
+        if actual_months < 12:
             # 22% of total contribution salaries, capped at 2 * avg_salary
             # Estimated based on months contributed (e.g., 0.5 year = 6 months * 0.22 * avg = 1.32 avg)
-            months_multiplier = min(2.0, total_years * 12 * 0.22)
+            months_multiplier = min(2.0, actual_months * 0.22)
             total = round(months_multiplier * effective_salary, 2)
             formula_id = "LUMP_SUM_BHXH_STANDARD"
             breakdown = [
-                f"1. Thời gian đóng BHXH dưới 01 năm ({total_years * 12:.0f} tháng đóng): Điểm c Khoản 2 Điều 70 58/VBHN-VPQH",
+                f"1. Thời gian đóng BHXH dưới 01 năm ({actual_months} tháng đóng): Điểm c Khoản 2 Điều 70 19/VBHN-VPQH",
                 "2. Mức hưởng bằng số tiền đã đóng vào quỹ (22% x tổng tiền lương đóng), tối đa bằng 02 tháng mức bình quân",
                 f"3. Hệ số hưởng áp dụng: {months_multiplier:.2f} tháng lương bình quân",
                 f"-> Tổng số tiền BHXH một lần nhận được: {total:,.0f} VNĐ",
@@ -664,16 +784,17 @@ class BenefitCalculator:
             total_amount=total,
             formula_id=formula_id,
             formula_description="BHXH một lần = Lương bình quân x (1.5 x số năm trước 2014 + 2.0 x số năm từ 2014)",
-            legal_basis="Điều 70 Văn bản hợp nhất 58/VBHN-VPQH & Điều 19 Nghị định 158/2025/NĐ-CP",
+            legal_basis="Điều 70 Văn bản hợp nhất 19/VBHN-VPQH & Điều 19 Nghị định 158/2025/NĐ-CP",
             variables={
                 "avg_salary": effective_salary,
                 "years_before_2014": tot_years_before,
                 "years_from_2014": tot_years_from,
                 "months_multiplier": months_multiplier,
+                "actual_contribution_months": actual_months,
             },
             breakdown=breakdown,
             needs_clarification=False,
-            explanation=f"Với {total_years:.1f} năm đóng BHXH, người lao động được nhận số tiền BHXH một lần là {total:,.0f} VNĐ.",
+            explanation=f"Với {actual_months} tháng đóng BHXH, số tiền tính được là {total:,.0f} VNĐ, nếu đáp ứng điều kiện hưởng BHXH một lần.",
         )
 
     # --------------------------------------------------------------------------
@@ -686,43 +807,58 @@ class BenefitCalculator:
         gender: Optional[str],  # "female" or "male"
         contribution_years: Optional[float],
         years_early: float = 0.0,
-        reference_salary: float = CURRENT_REFERENCE_SALARY,
+        reference_salary: Optional[float] = None,
+        minimum_pension_eligible: bool = False,
     ) -> CalculationResult:
         """
-        Tính mức lương hưu hằng tháng theo Điều 64, 65, 66 Luật BHXH (58/VBHN-VPQH).
+        Tính mức lương hưu hằng tháng theo Điều 64, 65, 66 Luật BHXH (19/VBHN-VPQH).
         Branches:
         - Nữ: 15 năm = 45%, mỗi năm sau + 2%, tối đa 75% (đạt tại 30 năm).
         - Nam:
           * Đóng >= 20 năm: 20 năm = 45%, mỗi năm sau + 2%, tối đa 75% (đạt tại 35 năm).
-          * Đóng từ 15 đến dưới 20 năm: 15 năm = 40%, mỗi năm sau + 2.25%.
+          * Đóng từ 15 đến dưới 20 năm: 15 năm = 40%, mỗi năm sau + 1%.
         - Nghỉ hưu sớm do suy giảm KNLĐ (Điều 65): giảm 2% cho mỗi năm nghỉ hưu trước tuổi.
-        - Mức tối thiểu: bằng mức tham chiếu (hoặc lương cơ sở).
+        - Chỉ áp sàn mức tham chiếu khi xác nhận đủ điều kiện chuyển tiếp tại khoản 11 Điều 141.
         """
+        invalid = cls._invalid_inputs("PENSION", avg_salary=(avg_salary, 1, 1e15, False),
+                                      contribution_years=(contribution_years, 0, 100, False),
+                                      years_early=(years_early, 0, 50, False),
+                                      reference_salary=(reference_salary, 1, 1e15, False))
+        if invalid:
+            return invalid
         missing: List[str] = []
         if avg_salary is None or avg_salary <= 0:
             missing.append("avg_salary")
-        if gender is None or gender.lower() not in ["female", "male", "nu", "nam", "nữ"]:
+        if not isinstance(gender, str) or gender.lower() not in ["female", "male", "nu", "nam", "nữ"]:
             missing.append("gender")
         if contribution_years is None or contribution_years <= 0:
             missing.append("contribution_years")
 
         if missing:
+            labels = {"avg_salary": "mức bình quân tiền lương tháng đóng BHXH", "gender": "giới tính",
+                      "contribution_years": "tổng số năm đã đóng BHXH"}
             return CalculationResult(
                 benefit_type="PENSION",
                 total_amount=0.0,
                 formula_id="PENSION_FEMALE_STANDARD",
                 formula_description="Lương hưu hằng tháng = Tỷ lệ hưởng (%) * Mức bình quân tiền lương tháng đóng BHXH",
-                legal_basis="Điều 64, Điều 66 Văn bản hợp nhất 58/VBHN-VPQH (Luật BHXH)",
+                legal_basis="Điều 64, Điều 66 Văn bản hợp nhất 19/VBHN-VPQH (Luật BHXH)",
                 variables={"years_early": years_early},
                 needs_clarification=True,
                 missing_fields=missing,
-                explanation="Cần cung cấp mức bình quân tiền lương tháng đóng BHXH, giới tính và tổng số năm đóng BHXH để tính lương hưu.",
+                explanation=("Lương hưu hằng tháng bằng tỷ lệ hưởng nhân với mức bình quân tiền lương tháng đóng BHXH. "
+                             "Để tính số tiền của bạn, bạn cho biết " + " và ".join(labels[name] for name in missing) + " được không?"),
             )
 
         # -- Type narrowing for Pyright --
         assert avg_salary is not None
         assert gender is not None
         assert contribution_years is not None
+
+        if years_early > 0 and contribution_years < 20:
+            return CalculationResult("PENSION", 0.0, "Điều kiện nghỉ hưu do suy giảm khả năng lao động", "Điều 65 Luật BHXH", {},
+                                     is_eligible=False, ineligibility_reason="Chưa đủ 20 năm đóng BHXH theo Điều 65.",
+                                     explanation="Nghỉ hưu trước tuổi do suy giảm khả năng lao động cần từ đủ 20 năm đóng BHXH và các điều kiện tuổi, suy giảm tương ứng.")
 
         g = gender.lower()
         is_female = g in ["female", "nu", "nữ"]
@@ -734,70 +870,61 @@ class BenefitCalculator:
                 total_amount=0.0,
                 formula_id="PENSION_FEMALE_STANDARD" if is_female else "PENSION_MALE_STANDARD",
                 formula_description="Điều kiện hưởng lương hưu: Đóng BHXH từ đủ 15 năm trở lên (Điều 64)",
-                legal_basis="Điều 64 Văn bản hợp nhất 58/VBHN-VPQH",
+                legal_basis="Điều 64 Văn bản hợp nhất 19/VBHN-VPQH",
                 variables={"contribution_years": contribution_years},
                 is_eligible=False,
-                ineligibility_reason=f"Thời gian đóng BHXH là {contribution_years:.1f} năm, chưa đủ điều kiện tối thiểu 15 năm đóng BHXH để hưởng lương hưu theo Điều 64 58/VBHN-VPQH.",
+                ineligibility_reason=f"Thời gian đóng BHXH là {contribution_years:.1f} năm, chưa đủ điều kiện tối thiểu 15 năm đóng BHXH để hưởng lương hưu theo Điều 64 19/VBHN-VPQH.",
                 needs_clarification=False,
                 explanation=f"Người lao động chưa đủ điều kiện hưởng lương hưu hàng tháng vì thời gian đóng BHXH mới đạt {contribution_years:.1f} năm (yêu cầu từ đủ 15 năm).",
             )
 
-        # Standard percentage calculation (Khoản 1 Điều 66)
-        if is_female:
-            base_years = 15.0
-            base_rate = 0.45
-            rate = base_rate + max(0.0, contribution_years - base_years) * 0.02
-            rate = min(0.75, rate)
-            formula_id = "PENSION_FEMALE_STANDARD"
-            rate_desc = f"Lao động nữ: 15 năm đầu = 45% + {(contribution_years - 15) * 2:.1f}% ({contribution_years - 15:.1f} năm x 2%) = {rate * 100:.1f}% (tối đa 75%)"
-        else:
-            if contribution_years >= 20.0:
-                base_years = 20.0
-                base_rate = 0.45
-                rate = base_rate + max(0.0, contribution_years - base_years) * 0.02
-                rate = min(0.75, rate)
-                formula_id = "PENSION_MALE_STANDARD"
-                rate_desc = f"Lao động nam (>=20 năm): 20 năm đầu = 45% + {(contribution_years - 20) * 2:.1f}% ({contribution_years - 20:.1f} năm x 2%) = {rate * 100:.1f}% (tối đa 75%)"
-            else:
-                base_years = 15.0
-                base_rate = 0.40
-                rate = base_rate + (contribution_years - 15.0) * 0.0225
-                formula_id = "PENSION_MALE_15_TO_20Y"
-                rate_desc = f"Lao động nam (15-20 năm): 15 năm đầu = 40% + {(contribution_years - 15) * 2.25:.2f}% ({contribution_years - 15:.1f} năm x 2.25%) = {rate * 100:.2f}%"
+        # Eligibility uses actual months; only the benefit rate rounds partial
+        # contribution years (Article 5(6)), after the minimum-tenure gates.
+        actual_contribution_years = contribution_years
+        full_years, extra_months = divmod(round(contribution_years * 12), 12)
+        contribution_years = full_years + (0.5 if 0 < extra_months <= 6 else 1 if extra_months > 6 else 0)
+        rate, formula_id, rate_desc = standard_pension_rate(contribution_years, is_female)
 
-        # Early retirement deduction (Khoản 2 Điều 66)
+        # Early retirement deduction (Khoản 3 Điều 66); whole months, not
+        # linear interpolation of the yearly 2% rate.
         deduction = 0.0
         if years_early > 0:
-            deduction = years_early * 0.02
+            whole_years, remaining_months = divmod(round(years_early * 12), 12)
+            deduction = whole_years * 0.02 + (0.01 if remaining_months >= 6 else 0.0)
             rate = max(0.0, rate - deduction)
             formula_id = "PENSION_EARLY_IMPAIRMENT"
 
         monthly_pension = round(rate * avg_salary, 2)
-        # Floor comparison
-        effective_pension = max(monthly_pension, reference_salary)
+        reference_salary = reference_salary if reference_salary is not None else reference_salary_at()
+        apply_floor = minimum_pension_eligible is True and actual_contribution_years >= 20 and reference_salary is not None
+        effective_pension = max(monthly_pension, reference_salary) if apply_floor and reference_salary is not None else monthly_pension
 
         breakdown = [
-            f"1. Giới tính: {'Nữ' if is_female else 'Nam'}, Thời gian đóng BHXH: {contribution_years:.1f} năm",
+            f"1. Giới tính: {'Nữ' if is_female else 'Nam'}, Thời gian đóng BHXH thực tế: {round(actual_contribution_years * 12)} tháng; tính mức hưởng: {contribution_years:.1f} năm theo khoản 6 Điều 5.",
             f"2. Tỷ lệ hưởng lương hưu tiêu chuẩn: {rate_desc}",
         ]
         if years_early > 0:
-            breakdown.append(f"3. Giảm trừ nghỉ hưu trước tuổi ({years_early} năm): -{deduction * 100:.1f}% (Khoản 2 Điều 66)")
+            breakdown.append(f"3. Giảm trừ nghỉ hưu trước tuổi ({years_early} năm): -{deduction * 100:.1f}% (Khoản 3 Điều 66)")
             breakdown.append(f"4. Tỷ lệ hưởng sau giảm trừ: {rate * 100:.2f}%")
-        breakdown.append(f"-> Mức lương hưu hàng tháng: {rate * 100:.2f}% x {avg_salary:,.0f} = {monthly_pension:,.0f} VNĐ/tháng (tối thiểu {reference_salary:,.0f} VNĐ)")
+        breakdown.append(f"-> Mức lương hưu theo tỷ lệ: {rate * 100:.2f}% x {avg_salary:,.0f} = {monthly_pension:,.0f} VNĐ/tháng")
+        breakdown.append(f"Áp dụng mức sàn {reference_salary:,.0f} VNĐ theo khoản 11 Điều 141." if apply_floor
+                         else "Chưa áp dụng mức sàn: cần kiểm tra riêng điều kiện chuyển tiếp tại khoản 11 Điều 141. Phép tính chưa xác nhận điều kiện về tuổi và suy giảm khả năng lao động.")
 
         return CalculationResult(
             benefit_type="PENSION",
             total_amount=effective_pension,
             formula_id=formula_id,
-            formula_description="Lương hưu = Tỷ lệ hưởng (%) * Lương bình quân đóng BHXH (Khoản 1, 2 Điều 66)",
-            legal_basis="Điều 64, Điều 66 Văn bản hợp nhất 58/VBHN-VPQH",
+            formula_description="Lương hưu = Tỷ lệ hưởng (%) * Lương bình quân đóng BHXH (Khoản 1, 3 Điều 66)",
+            legal_basis="Điều 64, Điều 66 Văn bản hợp nhất 19/VBHN-VPQH",
             variables={
                 "avg_salary": avg_salary,
                 "gender": "female" if is_female else "male",
-                "contribution_years": contribution_years,
+                "contribution_years": actual_contribution_years,
+                "benefit_contribution_years": contribution_years,
                 "years_early": years_early,
                 "pension_rate": rate,
                 "monthly_pension": effective_pension,
+                "minimum_pension_applied": apply_floor,
             },
             breakdown=breakdown,
             needs_clarification=False,
@@ -822,6 +949,10 @@ class BenefitCalculator:
         - >= 81% hoặc chết: ít nhất 30.0 tháng tiền lương.
         - Lỗi do người lao động: ít nhất 40% mức bồi thường tương ứng.
         """
+        invalid = cls._invalid_inputs("EMPLOYER_ACCIDENT_COMPENSATION", monthly_salary=(monthly_salary, 1, 1e15, False),
+                                      impairment_percent=(impairment_percent, 0, 100, True))
+        if invalid:
+            return invalid
         missing: List[str] = []
         if monthly_salary is None or monthly_salary <= 0:
             missing.append("monthly_salary")
@@ -864,8 +995,8 @@ class BenefitCalculator:
             base_months = months
             months = round(months * 0.4, 4)
             formula_id = "EMPLOYER_ACCIDENT_FAULT"
-            regime = f"Trợ cấp TNLĐ do lỗi của người lao động: 40% của mức bồi thường {base_months:.1f} tháng = {months:.2f} tháng lương (Điều 39)"
-            article_cite = "Điều 39 Luật 84/2015/QH13"
+            regime = f"Trợ cấp TNLĐ do lỗi của người lao động: 40% của mức bồi thường {base_months:.1f} tháng = {months:.2f} tháng lương (khoản 5 Điều 38)"
+            article_cite = "Khoản 5 Điều 38 Luật 84/2015/QH13"
         else:
             regime = f"Bồi thường TNLĐ thuộc trách nhiệm NSDLĐ: {months:.1f} tháng lương (Điều 38)"
             article_cite = "Điều 38 Luật 84/2015/QH13 & Điều 3 06/VBHN-BNV"
@@ -906,7 +1037,8 @@ class BenefitCalculator:
         impairment_percent: Optional[int],
         years_insured: float = 1.0,
         monthly_salary: Optional[float] = None,
-        reference_salary: float = CURRENT_REFERENCE_SALARY,
+        reference_salary: Optional[float] = None,
+        benefit_date: date | str | None = None,
     ) -> CalculationResult:
         """
         Tính trợ cấp từ Quỹ BH TNLĐ-BNN theo Điều 48, 49 Luật ATVSLĐ & 04/VBHN-BNV.
@@ -917,6 +1049,13 @@ class BenefitCalculator:
           * Tham chiếu: 31% = 30% mức tham chiếu; mỗi 1% thêm = 2% mức tham chiếu.
           * Thâm niên: < 1 năm = 0.5% tháng lương; mỗi năm thêm = 0.3% tháng lương.
         """
+        reference_salary = reference_salary if reference_salary is not None else reference_salary_at(benefit_date)
+        invalid = cls._invalid_inputs("FUND_ACCIDENT_BENEFIT", monthly_salary=(monthly_salary, 1, 1e15, False),
+                                      impairment_percent=(impairment_percent, 0, 100, True),
+                                      years_insured=(years_insured, 0, 100, False),
+                                      reference_salary=(reference_salary, 1, 1e15, False))
+        if invalid:
+            return invalid
         if impairment_percent is None or impairment_percent < 5:
             return CalculationResult(
                 benefit_type="FUND_ACCIDENT_BENEFIT",
@@ -929,6 +1068,14 @@ class BenefitCalculator:
                 missing_fields=["impairment_percent"],
                 explanation="Cần cung cấp tỷ lệ suy giảm khả năng lao động (từ 5% trở lên) để xác định mức trợ cấp từ Quỹ TNLĐ-BNN.",
             )
+
+        missing = [name for name, value in (("monthly_salary", monthly_salary), ("years_insured", years_insured),
+                                            ("reference_salary", reference_salary)) if value is None]
+        if missing:
+            return CalculationResult("FUND_ACCIDENT_BENEFIT", 0.0, "Chưa đủ dữ kiện tính tổng trợ cấp", "Điều 48, 49 Luật ATVSLĐ", {},
+                                     needs_clarification=True, missing_fields=missing,
+                                     explanation="Cần tiền lương đóng bảo hiểm, thời gian đóng và mức lương cơ sở tại thời điểm hưởng để tính đủ cả hai phần trợ cấp.")
+        assert reference_salary is not None and monthly_salary is not None
 
         if impairment_percent <= 30:
             # Trợ cấp một lần (Điều 48)
@@ -1003,8 +1150,21 @@ class BenefitCalculator:
         facts: Optional[Dict[str, Any]] = None,
     ) -> Optional[CalculationResult]:
         """Automatically parses natural language query or structured facts and calculates benefits deterministically."""
-        t = query.lower()
+        t = unicodedata.normalize("NFC", query).lower()
         facts = facts or {}
+        if asks_formula_only(query, facts):
+            return None
+        from rag.benefit_evidence import benefit_request
+        requested_benefit = benefit_request(query)
+        if requested_benefit and requested_benefit.purpose != "amount":
+            # An amount or contribution history can be given as a circumstance.
+            # Being asked whether a person qualifies never requires a wage input.
+            return None
+        when = event_date(t)
+        if re.search(r"\d{1,2}[/-]\d{1,2}[/-]20\d{2}", t) and when is None:
+            return None  # Invalid or multiple event dates require legal reasoning.
+        if any(k in t for k in ["tự nguyện", "chăm sóc con ốm", "con bị ốm", "con ốm", "điều trị vô sinh", "mang thai hộ", "nhận nuôi"]):
+            return None  # Separate regimes, not the standard compulsory formulas.
 
         # 0. Check if query or facts indicate calculation intent
         has_facts = bool(facts)
@@ -1022,87 +1182,217 @@ class BenefitCalculator:
 
         is_calc_query = any(k in t for k in [
             "bao nhiêu tiền", "được bao nhiêu tiền", "tính như thế nào", "tính sao", "tính tiền",
-            "nhận được bao nhiêu tiền", "được nhận", "nhận bao nhiêu", "được bao nhiêu", "hưởng bao nhiêu",
+            "nhận được bao nhiêu tiền", "nhận bao nhiêu", "được bao nhiêu", "hưởng bao nhiêu",
             "bồi thường bao nhiêu", "trợ cấp bao nhiêu", "cách tính", "công thức tính",
             "tính lương hưu", "tính trợ cấp", "tính thai sản", "tính ốm đau", "tính bảo hiểm một lần",
+            "tính làm thêm", "tính lương làm thêm", "tiền làm thêm là bao nhiêu",
+            "tiền làm thêm giờ là bao nhiêu", "lương làm thêm là bao nhiêu", "được trả bao nhiêu",
+            "tổng tiền làm thêm", "tổng tiền lương làm thêm", "tiền công làm thêm là bao nhiêu",
             "chi trả bao nhiêu", "tổng cộng bao nhiêu", "rút được bao nhiêu", "rút bao nhiêu"
-        ])
+        ]) or bool(re.search(r"\b(?:tính|chốt)(?:\s+(?:chính xác|tổng|số|giúp|giùm|dùm|cho tôi|cho mình)){0,3}\s+(?:tiền|lương|trợ cấp)\b", t))
+        is_calc_query = is_calc_query or bool(re.search(r"\b(?:số tiền|khoản tiền|mức tiền)\b[^.!?;\n]{0,95}\b(?:bao nhiêu|mấy triệu)\b", t))
+        is_calc_query = is_calc_query or bool(re.search(
+            r"\btiền\s+(?:lương|công)\b[^.!?;\n]{0,100}\bbao\s+nhiêu"
+            r"(?!\s+(?:giờ|tiếng|ngày|tháng|năm|tuổi)\b)", t,
+        ) and (
+            re.search(r"\btổng\s+(?:số\s+)?tiền\s+(?:lương|công)\b", t)
+            or overtime_hours(t) is not None
+        ))
+        if (
+            (has_asserted_overtime(t) or parse_is_night_overtime(t))
+            and re.search(r"hệ\s+số|bao\s+nhiêu\s*(?:%|phần\s+trăm)", t)
+            and not re.search(r"bao nhiêu (?:tiền|đồng)|(?:tính|tổng(?: số)?) (?:số )?tiền|còn thiếu bao nhiêu", t)
+        ):
+            return None  # Statutory percentage lookup, not a personal wage calculation.
         has_numeric_salary = bool(re.search(r"\d+\s*(?:triệu|tr|đồng|vnđ)", t))
         has_numeric_days = bool(re.search(r"\d+\s*ngày", t)) and any(k in t for k in ["ốm", "thai sản", "nghỉ", "vợ sinh", "bệnh"])
         has_numeric_impairment = bool(re.search(r"\d+\s*%", t)) and any(k in t for k in ["tai nạn", "tnlđ", "suy giảm"])
         has_numeric_years = bool(re.search(r"\d+\s*năm", t)) and any(k in t for k in ["đóng bhxh", "rút", "một lần", "hưu"])
 
+        # 0A. Statutory Regional Minimum Wage lookup / comparison (Nghị định 293/2025/NĐ-CP, effective 01/01/2026)
+        has_min_wage_intent = has_regional_minimum_wage_phrase(t) or bool(facts.get("minimum_wage_query"))
+        mw_region = facts.get("region") if "region" in facts else (parse_minimum_wage_region(t) if has_min_wage_intent else None)
+        if (
+            has_min_wage_intent
+            and (mw_region in {"I", "II", "III", "IV"} or
+                 (parse_salary(t) is not None and re.search(r"thấp hơn|đủ mức|đúng (?:luật|mức)|có đạt|trả thiếu", t)))
+            and not any(k in t for k in [
+                "tiền lương là gì", "khái niệm tiền lương", "sa thải", "chấm dứt", "báo trước",
+                "thử việc", "trợ cấp thôi việc", "trợ cấp thất nghiệp", "thai sản", "ốm đau",
+                "tai nạn", "kỷ luật", "làm thêm", "tăng ca", "xử phạt", "bị phạt",
+                "thuộc vùng nào", "thuộc vùng mấy", "phụ lục địa bàn",
+            ])
+        ):
+            from rag.labor_calculations import calculate_minimum_wage_comparison
+
+            h_wage = hourly_salary(t)
+            mw_unit = facts.get("unit") or (
+                "hour"
+                if (
+                    minimum_wage_units(t) == {"hour"}
+                    or (h_wage is not None and "tối thiểu tháng" not in t)
+                )
+                else "month"
+            )
+            if "paid_wage" in facts:
+                paid_w = facts["paid_wage"]
+            elif mw_unit == "hour":
+                paid_w = h_wage
+            else:
+                paid_w = parse_salary(t) if h_wage is None else None
+            from rag.legal_time import query_event_time
+            wage_time = query_event_time(query)
+            alternatives = re.search(r"\d[\d., ]*(?:đồng|triệu)?\s+(?:hay|hoặc)\s+\d", t)
+            unknown_period = re.search(r"(?:chưa (?:nêu|rõ|biết)|không (?:nêu|rõ|biết)) (?:thời điểm|kỳ lương|năm)", t)
+            if not wage_time.explicit and (alternatives or unknown_period):
+                return CalculationResult("MINIMUM_WAGE", 0, "", "", {}, needs_clarification=True,
+                    missing_fields=["reference_date"], explanation="Bạn muốn đối chiếu kỳ lương tháng và năm nào? Mức lương tối thiểu của từng vùng thay đổi theo thời điểm áp dụng.")
+            if alternatives:
+                paid_w = None  # The candidate statutory rates are not an employee's actual pay.
+            if wage_time.error or wage_time.start < date(2026, 1, 1) <= wage_time.end:
+                return CalculationResult("MINIMUM_WAGE", 0, "", "", {}, needs_clarification=True,
+                    missing_fields=["reference_date"], explanation="Cần xác định kỳ lương cụ thể vì thời gian đã khai có nhiều mức lương tối thiểu.")
+            return calculate_minimum_wage_comparison(mw_region, unit=mw_unit, paid_wage=paid_w,
+                                                    reference_date=wage_time.start)
+
+        has_convertible_monthly_rate = (
+            ("monthly_salary" in facts or monthly_salary_explicit(t) is not None)
+            and ("standard_monthly_hours" in facts or standard_monthly_hours(t) is not None)
+        )
+        has_explicit_wage_arithmetic = (
+            (has_asserted_overtime(t) or parse_is_night_overtime(t))
+            and ("hourly_salary" in facts or hourly_salary(t) is not None or has_convertible_monthly_rate)
+            and ("overtime_hours" in facts or overtime_hours(t) is not None)
+            and not any(k in t for k in (
+                "tối đa", "quá bao nhiêu", "giới hạn", "có được yêu cầu", "có bắt buộc",
+                "có quyền từ chối", "bị phạt", "xử phạt", "đồng ý", "sa thải", "chấm dứt",
+            ))
+        )
+
         # If facts are not provided, filter out pure procedural questions
         from rag.query_processor import is_scenario_or_legal_consultation
         is_scenario = is_scenario_or_legal_consultation(query)
-        if is_scenario and not is_calc_query:
+        if is_scenario and not (is_calc_query or has_explicit_wage_arithmetic):
             return None
 
         if not has_facts:
             is_pure_substantive = any(k in t for k in [
                 "hồ sơ", "thủ tục", "thời hạn giải quyết", "nguyên tắc"
-            ]) and not (is_calc_query or has_numeric_salary)
+            ]) and not (is_calc_query or has_numeric_salary or has_explicit_wage_arithmetic)
             if is_pure_substantive:
                 return None
-            if not (is_calc_query or has_numeric_salary or has_numeric_days or has_numeric_impairment or has_numeric_years):
+            if not (is_calc_query or has_explicit_wage_arithmetic or has_numeric_salary or has_numeric_days or has_numeric_impairment or has_numeric_years):
                 return None
-
-        # Helper for salary parsing
-        def parse_salary(text: str) -> Optional[float]:
-            m_trieu = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:triệu|tr)", text)
-            if m_trieu:
-                val_str = m_trieu.group(1).replace(",", ".")
-                return float(val_str) * 1_000_000
-            m_num = re.search(r"(\d{1,3}(?:\.\d{3}){2,})", text)
-            if m_num:
-                return float(m_num.group(1).replace(".", ""))
-            return None
 
         # Helper for days
         def parse_days(text: str) -> Optional[int]:
-            m = re.search(r"(\d+)\s*ngày", text)
-            return int(m.group(1)) if m else None
+            matches = re.findall(r"(?:nghỉ\s*(?:ốm|bệnh)?|ốm)\s*(\d+)\s*ngày", text)
+            if len(set(matches)) == 1:
+                return int(matches[0])
+            matches = re.findall(r"(?<![\d.,/-])(\d+)\s*ngày", text)
+            return int(matches[0]) if len(set(matches)) == 1 else None
 
         # Helper for impairment
         def parse_impairment(text: str) -> Optional[int]:
-            m = re.search(r"(\d+)\s*%", text)
-            return int(m.group(1)) if m else None
+            matches = re.findall(r"(?:suy giảm|thương tật|mất sức)(?:\s+(?:khả năng lao động|knlđ|là|tỷ lệ))*\s*(\d+)\s*%", text)
+            return int(matches[0]) if len(set(matches)) == 1 else None
 
-        # 1. Pension domain
-        is_pension = any(k in t for k in ["lương hưu", "nghỉ hưu", "hưu trí"]) or "gender" in facts or "years_early" in facts
+        # Regular night work is separate from overtime, including explicit negation.
+        regular_night = parse_is_night_overtime(t) and not has_asserted_overtime(t)
+        if regular_night and (is_calc_query or hourly_salary(t) is not None or has_convertible_monthly_rate):
+            from rag.labor_calculations import calculate_night_wage
+
+            return calculate_night_wage(
+                facts.get("hourly_salary", hourly_salary(t)),
+                facts.get("night_hours", overtime_hours(t)),
+                monthly_salary=facts.get("monthly_salary", monthly_salary_explicit(t)),
+                standard_monthly_hours=facts.get("standard_monthly_hours", standard_monthly_hours(t)),
+                already_paid=facts.get("already_paid", already_paid_amount(t)),
+            )
+
+        # 1. Overtime & Severance
+        if (is_calc_query or has_explicit_wage_arithmetic) and has_asserted_overtime(t):
+            from rag.labor_calculations import calculate_overtime_wage
+
+            day_type = facts["day_type"] if "day_type" in facts else parse_overtime_day_type(t)
+            day_ot = facts["daytime_overtime"] if "daytime_overtime" in facts else parse_daytime_overtime(t)
+            is_night_flag = facts["is_night"] if "is_night" in facts else parse_is_night_overtime(t)
+            h_sal = facts["hourly_salary"] if "hourly_salary" in facts else hourly_salary(t)
+            ot_h = facts["overtime_hours"] if "overtime_hours" in facts else overtime_hours(t)
+            m_sal = facts["monthly_salary"] if "monthly_salary" in facts else monthly_salary_explicit(t)
+            std_h = facts["standard_monthly_hours"] if "standard_monthly_hours" in facts else standard_monthly_hours(t)
+            paid_amt = facts["already_paid"] if "already_paid" in facts else already_paid_amount(t)
+            return calculate_overtime_wage(
+                h_sal,
+                ot_h,
+                day_type,
+                is_night=is_night_flag,
+                daytime_overtime=day_ot,
+                monthly_salary=m_sal,
+                standard_monthly_hours=std_h,
+                already_paid=paid_amt,
+            )
+        if ("trợ cấp thôi việc" in t or "trợ cấp mất việc" in t) and re.search(
+                r"(?:có|có được) (?:được )?tính vào|(?:có được tính|có tính) (?:khi|để) (?:xác định |tính )?thời gian", t):
+            if not re.search(r"(?:tổng |số )?tiền (?:trợ cấp |nhận được )?(?:là )?bao nhiêu|(?:tính|chốt) (?:số |tổng )?tiền", t):
+                return None
+        if is_calc_query and "trợ cấp thôi việc" in t:
+            from rag.conversational import fold_vietnamese
+            if asks_allowance_wage_basis(fold_vietnamese(query)):
+                return None
+            from rag.labor_calculations import calculate_severance_allowance
+
+            return calculate_severance_allowance(
+                facts.get("worked_months"), facts.get("insured_months"), facts.get("paid_months"),
+                facts.get("avg_salary_6m", parse_salary(t)), eligible_termination=facts.get("eligible_termination"),
+            )
+
+        # Benefit formulas below belong to the 2024 Social Insurance Law.
+        # Keep this gate after labor wage calculations, which have older bases.
+        from rag.legal_time import query_event_time
+        benefit_time = query_event_time(query)
+        if benefit_time.error or benefit_time.start < date(2025, 7, 1):
+            return None
+        broad_date = when is None and bool(re.search(r"(?:sinh con|nghỉ sinh|nghỉ hưu|nghỉ ốm).{0,25}\b(?:năm|tháng)\s+\d", t))
+        from rag.benefit_evidence import pension_amount_requested
+        is_pension = pension_amount_requested(query, facts)
         if is_pension:
-            avg_sal = facts.get("avg_salary") or parse_salary(t)
-            m_years = re.search(r"(\d+)\s*năm", t)
-            years = facts.get("contribution_years") or (float(m_years.group(1)) if m_years else None)
+            avg_sal = facts.get("avg_salary", parse_salary(t))
+            years = facts.get("contribution_years", parse_contribution_years(t))
             gender = facts.get("gender")
             if not gender:
-                if any(k in t for k in ["nữ", "chị", "bà", "cô"]):
+                if re.search(r"\b(?:nữ|chị|bà)\b|\bcô\s+(?!ng|ty)", t):
                     gender = "female"
-                elif any(k in t for k in ["nam", "anh", "ông"]):
+                elif re.search(r"\b(?:nam|anh|ông)\b", t):
                     gender = "male"
             y_early = facts.get("years_early", 0.0)
             if not y_early:
                 m_early = re.search(r"(?:nghỉ hưu sớm|trước tuổi)\s*(\d+)\s*năm", t)
                 if m_early:
                     y_early = float(m_early.group(1))
-            return cls.calculate_pension(
+            pension = cls.calculate_pension(
                 avg_salary=avg_sal,
                 gender=gender,
                 contribution_years=years,
                 years_early=y_early,
+                minimum_pension_eligible=facts.get("minimum_pension_eligible", False),
+                reference_salary=facts.get("reference_salary", reference_salary_at(when)),
             )
+            # A year may cross a reference-rate change, but cannot supply a
+            # missing contribution period or decide the person's pension rate.
+            return pension if pension.needs_clarification or not broad_date else None
+
+        if broad_date:
+            return None
 
         # 2. Sickness domain
         is_sickness = any(k in t for k in ["nghỉ ốm", "ốm đau", "chăm sóc con ốm", "bệnh dài ngày", "bị ốm", "ốm"]) or "sick_days" in facts
         if is_sickness:
-            preceding_sal = facts.get("preceding_salary") or parse_salary(t)
-            days = facts.get("sick_days") or parse_days(t)
-            is_lt = facts.get("is_long_term", False) or any(k in t for k in ["dài ngày", "bệnh dài ngày", "ung thư", "lao"])
-            years = facts.get("contribution_years")
-            if years is None:
-                m_years = re.search(r"(\d+)\s*năm", t)
-                if m_years:
-                    years = float(m_years.group(1))
+            preceding_sal = facts.get("preceding_salary", parse_salary(t))
+            days = facts.get("sick_days", parse_days(t))
+            is_lt = facts.get("is_long_term", bool(re.search(r"\b(?:bệnh dài ngày|bệnh cần chữa trị dài ngày|ung thư|bệnh lao|lao phổi)\b", t))
+                              and not bool(re.search(r"không\s+(?:phải|thuộc|mắc)\s+(?:là\s+)?(?:bệnh\s+)?dài ngày", t)))
+            years = facts.get("contribution_years", parse_contribution_years(t))
             is_af = facts.get("is_armed_forces", False) or any(k in t for k in ["sĩ quan", "quân đội", "công an", "lực lượng vũ trang"])
             return cls.calculate_sickness(
                 preceding_salary=preceding_sal,
@@ -1110,19 +1400,23 @@ class BenefitCalculator:
                 is_long_term=is_lt,
                 contribution_years=years,
                 is_armed_forces=is_af,
+                condition_type=facts.get("condition_type", "hazardous" if any(k in t for k in ["nặng nhọc", "độc hại", "nguy hiểm"]) else "normal"),
+                sick_days_used=facts.get("sick_days_used", 0),
             )
 
         # 3. Maternity domain
         is_maternity = any(k in t for k in ["thai sản", "nghỉ sinh", "sinh con", "sinh đôi", "sinh ba", "sinh một con", "vợ sinh"]) or "avg_salary_6m" in facts or "children_count" in facts or "paternity_case" in facts or "contribution_months_in_12m" in facts
         if is_maternity:
-            avg_sal = facts.get("avg_salary_6m") or parse_salary(t)
-            is_pat = facts.get("is_paternity", False) or any(k in t for k in ["chồng", "nam", "vợ sinh", "cha"])
+            avg_sal = facts.get("avg_salary_6m", parse_salary(t))
+            is_pat = facts.get("is_paternity", bool(re.search(r"\b(?:chồng|lao động nam|vợ sinh|người cha|tôi là nam)\b", t)))
             pat_case = facts.get("paternity_case", "normal")
             if "paternity_case" not in facts:
                 if "mổ" in t or "phẫu thuật" in t:
-                    pat_case = "twins_surgery" if "đôi" in t else "surgery"
+                    pat_case = "twins_surgery" if re.search(r"sinh\s+(?:đôi|ba|tư|[2-9]\s*con)", t) else "surgery"
                 elif "đôi" in t or "2 con" in t:
                     pat_case = "twins"
+                elif any(k in t for k in ["con thứ hai", "con thứ 2"]):
+                    pat_case = "second_child"
 
             leave_m = facts.get("leave_months")
             if leave_m is None:
@@ -1137,40 +1431,62 @@ class BenefitCalculator:
                 elif "sinh đôi" in t or "2 con" in t:
                     children = 2
                 else:
-                    m_children = re.search(r"(\d+)\s*con", t)
+                    m_children = re.search(r"sinh\s*(\d+)\s*con", t)
                     children = int(m_children.group(1)) if m_children else 1
+
+            second_child = facts.get("is_second_child", bool(re.search(r"con thứ (?:hai|2)\b", t)))
+            previous_alive = facts.get("previous_child_alive")
+            if previous_alive is None:
+                if re.search(r"con (?:đầu|đầu tiên|thứ nhất|thứ 1).{0,15}(?:đã mất|đã chết|không còn sống)", t):
+                    previous_alive = False
+                elif re.search(r"(?:con (?:đầu|đầu tiên|thứ nhất|thứ 1)|một con đẻ|1 con đẻ).{0,15}(?:còn sống|đang sống)", t):
+                    previous_alive = True
+
+            contributed = facts.get("contribution_months_in_12m")
+            if contributed is None:
+                match = re.search(r"đóng\s*(?:bhxh|bảo hiểm xã hội)?\s*(?:được\s*)?(\d+)\s*tháng\s*(?:trong|trên)\s*12\s*tháng", t)
+                if match:
+                    contributed = int(match.group(1))
 
             return cls.calculate_maternity(
                 avg_salary_6m=avg_sal,
-                contribution_months_in_12m=facts.get("contribution_months_in_12m"),
+                contribution_months_in_12m=contributed,
                 leave_months=leave_m,
                 children_count=children,
                 is_paternity=is_pat,
                 paternity_case=pat_case,
                 paternity_days=facts.get("paternity_days"),
                 is_special_condition=facts.get("is_special_condition", False),
+                total_contribution_months=facts.get("total_contribution_months"),
+                reference_salary=facts.get("reference_salary"),
+                benefit_date=when,
+                is_second_child=second_child,
+                previous_child_alive=previous_alive,
             )
 
         # 4. Lump-sum BHXH
         is_lump_sum_bhxh = any(k in t for k in [
             "bhxh một lần", "bhxh 1 lần", "bảo hiểm xã hội một lần", "rút bhxh", "lấy bhxh một lần",
             "rút một lần", "rút tiền bhxh", "rút được bhxh", "lấy một lần", "hưởng bhxh một lần"
-        ]) or "years_before_2014" in facts or "years_from_2014" in facts or "months_from_2014" in facts
+        ]) or ("bhxh" in t and "rút bao nhiêu" in t) or "years_before_2014" in facts or "years_from_2014" in facts or "months_from_2014" in facts
         if is_lump_sum_bhxh:
-            avg_sal = facts.get("avg_salary") or facts.get("avg_salary_all") or parse_salary(t)
+            avg_sal = facts.get("avg_salary", facts.get("avg_salary_all", parse_salary(t)))
             m_before = re.search(r"(\d+)\s*năm(?:[^\d]+)?trước(?:\s*năm)?\s*2014", t)
             m_from = re.search(r"(\d+)\s*năm(?:[^\d]+)?(?:từ|sau)(?:\s*năm)?\s*2014", t)
             y_before: float = float(facts["years_before_2014"]) if "years_before_2014" in facts else (float(m_before.group(1)) if m_before else 0.0)
             y_from: float = float(facts["years_from_2014"]) if "years_from_2014" in facts else (float(m_from.group(1)) if m_from else 0.0)
             if "years_from_2014" not in facts and not m_before and not m_from:
-                m_total_years = re.search(r"(\d+)\s*năm", t)
-                if m_total_years:
-                    y_from = float(m_total_years.group(1))
+                # Without the before/from-2014 split a total tenure is not
+                # enough to determine the multiplier for every year.
+                if parse_contribution_years(t) is not None:
+                    return CalculationResult("LUMP_SUM_BHXH", 0.0, "Cần phân kỳ thời gian đóng", "Điều 70 Luật BHXH", {},
+                                             needs_clarification=True, missing_fields=["contribution_periods"],
+                                             explanation="Cần biết thời gian đóng trước năm 2014 và từ năm 2014; không thể mặc định toàn bộ thời gian được tính theo mức 2 tháng lương/năm.")
 
             m_b: int = int(facts.get("months_before_2014", 0))
             m_f: int = int(facts.get("months_from_2014", 0))
             if not m_b and not m_f:
-                m_extra_months = re.search(r"(\d+)\s*tháng", t)
+                m_extra_months = re.search(r"(?:đóng\s*(?:bhxh)?\s*|\d+\s*năm\s*)(\d+)\s*tháng", t)
                 if m_extra_months and "trước sinh" not in t and "liền kề" not in t:
                     m_f = int(m_extra_months.group(1))
 
@@ -1200,9 +1516,12 @@ class BenefitCalculator:
             or ("is_employee_fault" in facts and has_accident_kw)
         )
         if is_accident_employer:
-            sal = facts.get("monthly_salary") or parse_salary(t)
-            imp = facts.get("impairment_percent") or parse_impairment(t)
-            is_fault = facts.get("is_employee_fault", False) or any(k in t for k in ["lỗi của chính", "lỗi do người lao động", "lỗi hoàn toàn do", "vi phạm quy chuẩn", "tự ý vi phạm"])
+            sal = facts.get("monthly_salary", parse_salary(t))
+            imp = facts.get("impairment_percent", parse_impairment(t))
+            fault_denied = bool(re.search(r"không\s+(?:phải\s+)?(?:hoàn toàn\s+)?(?:do\s+)?lỗi", t))
+            is_fault = facts.get("is_employee_fault")
+            if is_fault is None:
+                is_fault = not fault_denied and any(k in t for k in ["lỗi của chính", "lỗi do người lao động", "lỗi hoàn toàn do", "vi phạm quy chuẩn", "tự ý vi phạm"])
             return cls.calculate_employer_accident_compensation(
                 impairment_percent=imp,
                 monthly_salary=sal,
@@ -1217,14 +1536,15 @@ class BenefitCalculator:
             ])
         ) or ("years_insured" in facts and has_accident_kw)
         if is_accident_fund or (has_accident_kw and "suy giảm" in t and "%" in t and ("quỹ" in t or "hưởng gì" in t or "trợ cấp" in t)):
-            imp = facts.get("impairment_percent") or parse_impairment(t)
-            sal = facts.get("monthly_salary") or parse_salary(t)
-            m_years = re.search(r"(\d+)\s*năm", t)
-            y_ins = facts.get("years_insured") or (float(m_years.group(1)) if m_years else 1.0)
+            imp = facts.get("impairment_percent", parse_impairment(t))
+            sal = facts.get("monthly_salary", parse_salary(t))
+            y_ins = facts.get("years_insured", parse_contribution_years(t))
             return cls.calculate_fund_accident_benefit(
                 impairment_percent=imp,
                 years_insured=y_ins,
                 monthly_salary=sal,
+                reference_salary=facts.get("reference_salary"),
+                benefit_date=when,
             )
 
         return None

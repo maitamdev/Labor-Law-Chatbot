@@ -2,9 +2,82 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from rag.statutory_constraints import CHECKS, StatutoryConstraintEngine
 
 
+def test_fund_benefit_does_not_inject_employer_medical_bills_from_neighbouring_articles():
+    check = "WORKPLACE_ACCIDENT_LIABILITY"
+    employer = {"doc_id": "L_84_2015", "article_number": "38", "chunk_id": "L_84_2015#d38-k2"}
+    engine = StatutoryConstraintEngine()
+    fund = "Người suy giảm khả năng lao động do bệnh nghề nghiệp nhận trợ cấp của quỹ theo hình thức nào?"
+    assert check not in {f.check.check_id for f in engine.plan(fund, selected_chunks=[employer]).fired}
+    assert check in {f.check.check_id for f in engine.plan("Công ty có phải bồi thường do tai nạn lao động không?").fired}
+
+
+def test_overlapping_checks_do_not_backfill_citations_with_lower_ranked_articles():
+    from rag.statutory_constraints import FiredCheck, LegalCheck, verbatim_note
+    first = LegalCheck("one", "Một", ("primary",), "instruction")
+    second = LegalCheck("two", "Hai", ("primary", "secondary"), "instruction")
+    registry = {cid: {"content": cid} for cid in ("primary", "secondary")}
+    note, used = verbatim_note([FiredCheck(first, True), FiredCheck(second, True)], registry, max_quotes_per_check=1)
+    assert used == ["primary"] and "secondary" not in note and "Hai" not in note
+
+
+def test_dismissal_for_protected_reason_requires_its_exception_and_no_unrelated_offence():
+    engine = StatutoryConstraintEngine()
+    for reason in ("vì vừa kết hôn", "do đang mang thai", "vì nuôi con dưới 12 tháng"):
+        plan = engine.plan(f"Công ty được sa thải tôi {reason} không?",
+                           selected_chunks=[{"chunk_id": "VBHN_18_2026#d125-k1"}])
+        checks = {f.check.check_id for f in plan.fired}
+        assert "PROHIBITED_DISMISSAL_GROUND" in checks and "DISCIPLINE_PROCEDURE" not in checks
+        ids = {"VBHN_18_2026#d137-k3": "E1"}
+        assert engine.audit(plan, "Công ty không được sa thải vì lý do này [E1].", ids)
+        assert not engine.audit(plan, "Công ty không được sa thải vì lý do này, trừ các trường hợp "
+                                "luật nêu, ví dụ doanh nghiệp chấm dứt hoạt động [E1].", ids)
+    mixed = engine.plan("Công ty sa thải tôi do đang mang thai và cho rằng tôi vi phạm nội quy. Thủ tục thế nào?")
+    assert {"PROTECTED_MATERNITY", "DISCIPLINE_PROCEDURE"} <= {f.check.check_id for f in mixed.fired}
+
+
+def test_allowing_time_off_and_requesting_leave_notice_do_not_imply_dismissal():
+    engine = StatutoryConstraintEngine()
+    for q in ("Công ty cho tôi nghỉ phép năm bao nhiêu ngày?",
+              "Công ty cho nghỉ phép năm bao nhiêu ngày và chế độ BHXH gồm những gì?",
+              "Tôi được công ty cho nghỉ việc riêng. Có phải báo trước không?",
+              "Công ty cho tôi nghỉ 3 ngày hưởng nguyên lương, như vậy có đúng luật không?"):
+        fired = {f.check.check_id for f in engine.plan(q).fired}
+        assert fired.isdisjoint({"EMPLOYER_TERMINATION_TEST", "PROTECTED_ON_LEAVE"}), q
+    q = "Công ty cho tôi nghỉ việc ngay khi tôi đang nghỉ phép, việc này có đúng luật không?"
+    assert {"EMPLOYER_TERMINATION_TEST", "PROTECTED_ON_LEAVE"} <= {f.check.check_id for f in engine.plan(q).fired}
+
+
+def test_notice_timing_alone_does_not_require_remedies_for_unlawful_dismissal():
+    plan = StatutoryConstraintEngine().plan("Công ty đơn phương chấm dứt HĐLĐ của phi công thì phải báo trước bao lâu?")
+    assert "EMPLOYER_TERMINATION_TEST" not in {f.check.check_id for f in plan.fired}
+
+
+def test_employee_resignation_does_not_trigger_constraints_on_the_company():
+    from rag.issue_decomposer import IssueDecomposer
+    from rag.query_processor import employee_initiates_exit
+    from rag.query_router import QueryRouter
+
+    restrictions = {"PROTECTED_MATERNITY", "PROTECTED_ON_LEAVE", "PROTECTED_SICKNESS"}
+    for q in ("Lao động nữ mang thai có xác nhận việc tiếp tục làm việc ảnh hưởng xấu tới thai nhi thì có quyền đơn phương chấm dứt hợp đồng không?",
+              "Tôi bị ốm và muốn nghỉ việc, có phải báo trước?",
+              "Người lao động đang nghỉ phép năm có quyền đơn phương chấm dứt hợp đồng hay không?"):
+        assert employee_initiates_exit(q)
+        assert QueryRouter().route(q).actor == "EMPLOYEE"
+        assert restrictions.isdisjoint(f.check.check_id for f in StatutoryConstraintEngine().plan(q).fired)
+        assert all("PREGNANCY_DISMISSAL_PROHIBITION" not in i.required_evidence_roles
+                   for i in IssueDecomposer().decompose(q))
+    for q in ("Tôi đang mang thai. Công ty tôi có quyền đơn phương chấm dứt hợp đồng không?",
+              "Tôi muốn nghỉ việc nhưng công ty lại sa thải tôi khi tôi đang mang thai."):
+        assert not employee_initiates_exit(q)
+        assert "PROTECTED_MATERNITY" in {f.check.check_id for f in StatutoryConstraintEngine().plan(q).fired}
+
+
+@pytest.mark.local_data
 def test_all_constraint_inject_ids_exist_in_corpus():
     corpus_path = Path("data/processed/legal_documents_v3.jsonl")
     assert corpus_path.exists()
@@ -53,6 +126,7 @@ def test_workplace_accident_liability_fires():
     assert "L_84_2015#d39-k4" in injected_chunks
 
 
+@pytest.mark.local_data
 def test_multi_issue_diploma_deposit_and_discipline_limitation_end_to_end():
     from rag.case_analyzer import CaseAnalyzer
     from rag.context_builder import ContextBuilder

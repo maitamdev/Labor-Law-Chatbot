@@ -1,0 +1,11 @@
+rules:
+  - id: vietlabor-tls-certificate-verification-disabled
+    languages: [python]
+    severity: ERROR
+    message: Keep TLS certificate verification enabled when downloading legal sources.
+    pattern: $CONTEXT.verify_mode = ssl.CERT_NONE
+  - id: vietlabor-tls-hostname-verification-disabled
+    languages: [python]
+    severity: ERROR
+    message: Keep TLS hostname verification enabled when downloading legal sources.
+    pattern: $CONTEXT.check_hostname = False

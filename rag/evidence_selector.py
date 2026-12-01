@@ -14,14 +14,17 @@ Score magnitudes follow a documented scale (see config/evidence_scoring_rules.ya
 """
 from __future__ import annotations
 
-import datetime
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from config.metadata_registry import get_verified_metadata
+from rag.birth_leave_intent import maternity_return_timing
+from rag.evidence_mapper import parse_statutory_num, statutory_num_int, statutory_sort_key
 from rag.legal_issue_parser import LegalIssue
+from rag.legal_time import assess_source, query_event_time
+from rag.retirement_context import affirmative_retirement_text
 
 logger = logging.getLogger(__name__)
 
@@ -57,8 +60,8 @@ class ScoredEvidence:
     """A candidate evidence chunk scored against a legal issue."""
     chunk_id: str
     doc_id: str
-    article_number: Optional[int]
-    clause_number: Optional[int]
+    article_number: Optional[Union[int, str]]
+    clause_number: Optional[Union[int, str]]
     point: Optional[str]
     content: str
     article_title: str
@@ -138,8 +141,8 @@ class EvidenceSelector:
         art_title = str(meta.get("article_title") or "")
         content = str(chunk.get("content") or meta.get("content") or "")
         rule_type = meta.get("rule_type") or self._classify_chunk_rule_type(cid, art_title, content)
-        art_num = int(str(meta["article_number"])) if str(meta.get("article_number")).isdecimal() else None
-        cl_num = int(str(meta["clause_number"])) if str(meta.get("clause_number")).isdecimal() else None
+        art_num = parse_statutory_num(meta.get("article_number"))
+        cl_num = parse_statutory_num(meta.get("clause_number"))
         point = str(meta.get("point") or "").strip().lower() or None
         legal_event = meta.get("legal_event") or self._classify_chunk_legal_event(doc_id, art_num, art_title, content)
         evidence_roles = meta.get("evidence_roles") or self._classify_chunk_evidence_roles(cid, doc_id, art_num, cl_num, point, art_title, content)
@@ -171,6 +174,10 @@ class EvidenceSelector:
             "clause_number": cl_num,
             "point": point,
             "content": content,
+            "chapter": meta.get("chapter"),
+            "section": meta.get("section"),
+            **{key: meta[key] for key in ("provision_effective_from", "provision_effective_to", "temporal_verified",
+                                          "provision_status") if key in meta},
             "domain": doc_meta.get("domain") or meta.get("domain") or "CORE_LABOR",
             "status": normalized_status,
             "effective_from": doc_meta.get("effective_from") or meta.get("effective_from"),
@@ -183,7 +190,7 @@ class EvidenceSelector:
         }
 
     @staticmethod
-    def _classify_chunk_legal_event(doc_id: str, article_number: Optional[int], article_title: str, content: str) -> str:
+    def _classify_chunk_legal_event(doc_id: str, article_number: Optional[Union[int, str]], article_title: str, content: str) -> str:
         """Classifies a chunk into its primary legal event."""
         c_all = (article_title + " " + content).lower()
         if doc_id in ["L_84_2015", "ND_39_2016", "VBHN_04_BNV_2026", "VBHN_05_BNV_2026", "VBHN_06_BNV_2026"]:
@@ -191,13 +198,20 @@ class EvidenceSelector:
                 return "OCCUPATIONAL_DISEASE"
             return "OCCUPATIONAL_ACCIDENT"
         if doc_id in ["VBHN_58_2025", "ND_158_2025", "ND_159_2025", "TT_12_2025", "ND_176_2025"]:
-            if article_number in [24, 25, 26, 27, 28, 29] or "ốm đau" in article_title.lower():
+            # Article numbers belong to one document/version. The previous
+            # 2014 ranges incorrectly labelled current contribution rules as
+            # maternity and also applied those ranges to unrelated decrees.
+            art = statutory_num_int(article_number) or 0
+            title = article_title.lower()
+            if "ốm đau" in title or (doc_id == "VBHN_58_2025" and 42 <= art <= 49):
                 return "ORDINARY_SICKNESS"
-            if article_number in [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41] or "thai sản" in article_title.lower():
+            if "thai sản" in title or (doc_id == "VBHN_58_2025" and (50 <= art <= 63 or 94 <= art <= 97)):
                 return "MATERNITY"
-            if article_number in [66, 67, 68, 69, 70, 71] or "tử tuất" in article_title.lower() or "mai táng" in article_title.lower():
+            if "tuất" in title or "mai táng" in title:
                 return "SURVIVORSHIP"
-            if article_number in [2, 21] or "tham gia" in article_title.lower() or "đối tượng" in article_title.lower():
+            if "lương hưu" in title or "hưu trí" in title:
+                return "RETIREMENT"
+            if (doc_id == "VBHN_58_2025" and art in {2, 13, *range(25, 42)}) or "tham gia" in title:
                 return "INSURANCE_CONTRIBUTION"
             return "SOCIAL_INSURANCE"
         if doc_id in ["LVL_74_2025", "ND_374_2025"] or "thất nghiệp" in article_title.lower():
@@ -254,8 +268,8 @@ class EvidenceSelector:
     def _classify_chunk_evidence_roles(
         chunk_id: str,
         doc_id: str,
-        article_number: Optional[int],
-        clause_number: Optional[int],
+        article_number: Optional[Union[int, str]],
+        clause_number: Optional[Union[int, str]],
         point: Optional[str],
         article_title: str,
         content: str,
@@ -301,6 +315,23 @@ class EvidenceSelector:
             if clause_number == 2:
                 roles.append("FORMATION_FREEDOM_LIMITS")
 
+        if doc_id == "VBHN_18_2026":
+            if article_number == 119 and clause_number == 1:
+                roles.append("INTERNAL_RULE_REGISTRATION_AUTHORITY")
+            if article_number == 119 and clause_number == 5:
+                roles.append("INTERNAL_RULE_DELEGATED_AUTHORITY")
+            if article_number == 121:
+                roles.append("INTERNAL_RULE_COMMENCEMENT")
+            if article_number == 22 and clause_number == 2:
+                roles.append("CONTRACT_APPENDIX_RULE")
+            if article_number == 33 and clause_number == 2:
+                roles.append("CONTRACT_AMENDMENT_AGREEMENT")
+            if article_number == 29 and clause_number == 4:
+                roles.append("WORK_REASSIGNMENT_STOPPAGE_WAGE")
+
+        if doc_id == "ND_129_2025" and article_number == 67:
+            roles.append("INTERNAL_RULE_DELEGATED_AUTHORITY")
+
         # Multiple Labor Contracts (Điều 19 BLLĐ 2019)
         if doc_id == "VBHN_18_2026" and article_number == 19:
             roles.append("MULTIPLE_CONTRACTS_PERMISSION")
@@ -334,7 +365,7 @@ class EvidenceSelector:
             roles.append("DISCIPLINE_LIMITATION_PERIOD")
 
         # Employer Insurance Obligation
-        if (doc_id == "VBHN_18_2026" and article_number == 168) or (doc_id == "VBHN_58_2025" and article_number in [2, 21]) or (doc_id == "LVL_74_2025" and article_number in [59, 75]):
+        if (doc_id == "VBHN_18_2026" and article_number == 168) or (doc_id == "VBHN_58_2025" and article_number in [2, 13, 34]) or (doc_id == "LVL_74_2025" and article_number in [31, 32, 33]):
             roles.append("EMPLOYER_INSURANCE_OBLIGATION")
         elif "nghĩa vụ tham gia bảo hiểm xã hội" in c_all or "phải tham gia bảo hiểm xã hội bắt buộc" in c_all or "trách nhiệm tham gia bảo hiểm" in c_all:
             roles.append("EMPLOYER_INSURANCE_OBLIGATION")
@@ -364,12 +395,28 @@ class EvidenceSelector:
             roles.append("INSURANCE_FUND_ENTITLEMENT")
 
         # Sickness Benefits
-        if doc_id == "VBHN_58_2025" and article_number in [25, 26, 28]:
-            roles.extend(["SICKNESS_BENEFIT_DURATION", "SICKNESS_BENEFIT_RATE"])
+        if doc_id == "VBHN_58_2025" and article_number == 42:
+            roles.append("SICKNESS_ELIGIBILITY")
+        if doc_id == "VBHN_58_2025" and article_number in [43, 44]:
+            roles.append("SICKNESS_BENEFIT_DURATION")
+        if doc_id == "VBHN_58_2025" and article_number == 45:
+            roles.append("SICKNESS_BENEFIT_RATE")
 
+        if doc_id == "VBHN_18_2026" and article_number == 139 and clause_number == 4:
+            roles.append("EARLY_MATERNITY_RETURN")
+        if doc_id == "VBHN_18_2026" and article_number == 140:
+            roles.append("JOB_AFTER_MATERNITY")
         # Maternity Benefits
-        if doc_id == "VBHN_58_2025" and article_number in [31, 34, 38, 39]:
+        if doc_id == "VBHN_58_2025" and article_number in (*range(50, 64), *range(94, 98)):
+            from rag.birth_leave_intent import FAMILY_BENEFIT_ARTICLES
+            roles.extend(role for role, article in FAMILY_BENEFIT_ARTICLES.items() if article_number == article)
             roles.append("MATERNITY_BENEFIT")
+            if article_number in {50, 94}:
+                roles.append("MATERNITY_ELIGIBILITY")
+            if article_number in {58, 59, 95}:
+                roles.append("MATERNITY_RATE")
+            if article_number in {61, 62, 63, 96, 97}:
+                roles.append("MATERNITY_PROCEDURE")
 
         # Vocational Training Duties & Cost Refund
         if doc_id == "VBHN_18_2026":
@@ -513,44 +560,47 @@ class EvidenceSelector:
         q_spec = getattr(issue, "question_specificity", "GENERAL_PRINCIPLE")
         issue_domain = getattr(issue, "domain", "CORE_LABOR")
 
-        # Status-aware guard: suppressed repealed law from overriding current law
-        if c_status == "REPEALED":
-            s_top += SCORE_HARD_SUPPRESS  # -15.0
-        elif c_status in {"NEEDS_VERIFICATION", "UNKNOWN", ""}:
-            # Unverified legal status must never outrank verified current law.
+        # Use the same provision-level effective interval as retrieval. A document
+        # marked repealed today can still be the governing source at the event.
+        event = issue.applicability_time or query_event_time(issue.raw_query)
+        usable, reason = assess_source(m, event)
+        if not usable and (reason == "outside_labor_scope" or
+                           q_spec != "CURRENT_STATUS" and reason == "outside_effective_interval" or
+                           c_status in {"REPEALED", "EXPIRED"} and not event.explicit):
+            s_top += SCORE_HARD_SUPPRESS
+        elif c_status in {"NEEDS_VERIFICATION", "UNKNOWN", ""} or not usable and reason == "unknown_expiry_date":
             s_top -= SCORE_STRONG
 
-        effective_from = m.get("effective_from")
-        if effective_from and q_spec != "CURRENT_STATUS":
-            try:
-                if datetime.date.fromisoformat(str(effective_from)) > datetime.date.today():
-                    s_top += SCORE_HARD_SUPPRESS
-            except ValueError:
-                s_top -= SCORE_STRONG
-        effective_to = m.get("effective_to")
-        if effective_to and q_spec != "CURRENT_STATUS":
-            try:
-                if datetime.date.fromisoformat(str(effective_to)) < datetime.date.today():
-                    s_top += SCORE_HARD_SUPPRESS
-            except ValueError:
-                s_top -= SCORE_STRONG
+        benefit = issue.requested_benefit
+        if benefit:
+            s_top += SCORE_LOCK * benefit.compatibility(m)
 
         # Preamble Suppression: Preambles must NEVER override substantive statutory articles
-        # unless query is explicitly asking about document validity/enactment (CURRENT_STATUS)
-        if (cid.endswith("#preamble") or rule_type == "PREAMBLE") and q_spec != "CURRENT_STATUS":
-            s_top += SCORE_HARD_SUPPRESS  # -15.0
+        # unless query explicitly asks about document enactment / effective status.
+        if cid.endswith("#preamble") or rule_type == "PREAMBLE":
+            q_low_pre = issue.raw_query.lower()
+            asks_doc_status = (
+                q_spec == "CURRENT_STATUS"
+                and any(k in q_low_pre for k in ("có hiệu lực", "còn hiệu lực", "ban hành", "thay thế"))
+                and "giấy phép" not in q_low_pre
+                and "hợp đồng" not in q_low_pre
+            )
+            if not asks_doc_status:
+                s_top += SCORE_HARD_SUPPRESS  # -15.0
+
+        art_int = statutory_num_int(art_num)
 
         # Strike Suppression: Articles 198-220 of VBHN_18_2026 (Chương XIV: Đình công)
         # and Decree 145 Phụ lục VI (nơi không được đình công)
         # must NEVER be cited unless query explicitly mentions "đình công" or "tranh chấp tập thể"
-        if (doc_id == "VBHN_18_2026" and art_num and 198 <= art_num <= 220) or ("đình công" in c_lower or "phụ lục vi" in c_lower or (doc_id == "ND_145_2020" and "pl6" in cid.lower())):
+        if (doc_id == "VBHN_18_2026" and art_int is not None and 198 <= art_int <= 220) or ("đình công" in c_lower or "phụ lục vi" in c_lower or (doc_id == "ND_145_2020" and "pl6" in cid.lower())):
             q_low = issue.raw_query.lower()
             if not any(k in q_low for k in ["đình công", "dinh cong", "tranh chấp tập thể", "tranh chấp lao động tập thể"]):
                 s_top += SCORE_HARD_SUPPRESS  # -15.0
 
         # Foreign Worker Suppression: Articles 151-157 of VBHN_18_2026 (Chương XI: Lao động nước ngoài)
         # and Decree 219/2025 must NEVER be cited unless query explicitly mentions foreign worker terms
-        if (doc_id == "VBHN_18_2026" and art_num and 151 <= art_num <= 157) or doc_id in ["ND_219_2025", "ND_152_2020", "ND_70_2023"]:
+        if (doc_id == "VBHN_18_2026" and art_int is not None and 151 <= art_int <= 157) or doc_id in ["ND_219_2025", "ND_152_2020", "ND_70_2023"]:
             q_low = issue.raw_query.lower()
             if not any(k in q_low for k in ["nước ngoài", "ngoại quốc", "giấy phép lao động", "gplđ", "work permit", "chấp thuận sử dụng"]):
                 s_top += SCORE_HARD_SUPPRESS  # -15.0
@@ -570,23 +620,23 @@ class EvidenceSelector:
                 s_top += SCORE_LOCK  # +5.0
                 # Case: UI mandatory coverage / participation / foreign worker
                 if any(k in issue.raw_query.lower() for k in ["bắt buộc phải đóng", "phải đóng", "đối tượng tham gia", "đóng bảo hiểm thất nghiệp", "nước ngoài"]):
-                    if doc_id == "LVL_74_2025" and art_num in [59, 75]:
+                    if doc_id == "LVL_74_2025" and art_num in [31, 32, 33]:
                         s_top += 5.0
                 # Case: UI entitlement conditions / application
                 if any(k in issue.raw_query.lower() for k in ["điều kiện", "hưởng trợ cấp thất nghiệp", "nhận bhtn", "lấy thất nghiệp", "thủ tục"]):
-                    if doc_id == "LVL_74_2025" and art_num == 81:
+                    if doc_id == "LVL_74_2025" and art_num == 38:
                         s_top += 5.0
-                    elif doc_id == "ND_374_2025" and art_num in [4, 9]:
+                    elif doc_id == "ND_374_2025" and art_num in [14, 16] and any(k in issue.raw_query.lower() for k in ["hồ sơ", "thủ tục", "nộp"]):
                         s_top += 4.0
                 # Case: Nợ BHXH và chốt sổ BHTN
                 if any(k in issue.raw_query.lower() for k in ["nợ bhxh", "nợ tiền", "chốt sổ"]):
-                    if doc_id == "ND_374_2025" and art_num == 9:
+                    if doc_id == "ND_374_2025" and art_num in [6, 14]:
                         s_top += 5.0
-                    elif doc_id == "LVL_74_2025" and art_num == 81:
+                    elif doc_id == "LVL_74_2025" and art_num == 38:
                         s_top += 4.0
                 # Case: UI termination upon finding new employment
                 if any(k in issue.raw_query.lower() for k in ["bị cắt tiền", "chấm dứt hưởng", "việc làm mới", "tìm được việc"]):
-                    if "chấm dứt hưởng" in art_title.lower() or (doc_id == "LVL_74_2025" and art_num == 63):
+                    if "chấm dứt hưởng" in art_title.lower() or (doc_id == "LVL_74_2025" and art_num == 41):
                         s_top += 4.0
             else:
                 s_top -= SCORE_STRONG
@@ -611,22 +661,27 @@ class EvidenceSelector:
                     elif doc_id == "VBHN_58_2025" and art_num == 98:
                         s_top += 3.0
                 # Sickness benefit
-                if any(k in q_low for k in ["ốm đau", "dài ngày", "12 tháng"]):
-                    if doc_id == "VBHN_58_2025" and art_num == 26:
+                if any(k in q_low for k in ["ốm đau", "dài ngày"]):
+                    if doc_id == "VBHN_58_2025" and art_num == 43:
                         s_top += 5.0
-                    elif doc_id == "VBHN_58_2025" and art_num == 28:
+                    elif doc_id == "VBHN_58_2025" and art_num == 45:
                         s_top += 3.0
                 # Maternity benefit
                 if any(k in q_low for k in ["thai sản", "sinh con", "nghỉ sinh"]):
-                    if doc_id == "VBHN_58_2025" and art_num == 39:
+                    if doc_id == "VBHN_58_2025" and art_num == 59:
                         s_top += 4.0
-                    elif doc_id == "VBHN_58_2025" and art_num == 31:
+                    elif doc_id == "VBHN_58_2025" and art_num == 50:
                         s_top += 4.0
-                    elif doc_id == "VBHN_58_2025" and art_num == 34:
+                    elif doc_id == "VBHN_58_2025" and art_num == 53:
                         s_top += 3.0
+                    if "tự nguyện" in q_low and doc_id == "VBHN_58_2025":
+                        if art_num in {94, 95, 96, 97}:
+                            s_top += 8.0
+                        elif art_int is not None and 50 <= art_int <= 63:
+                            s_top -= 8.0
                 # Survivorship / death benefit
                 if any(k in q_low for k in ["chết", "qua đời", "tử vong", "thân nhân", "mai táng", "tuất"]):
-                    if doc_id == "VBHN_58_2025" and art_num in [66, 67]:
+                    if doc_id == "VBHN_58_2025" and art_num in [84, 85, 86, 87, 88, 89]:
                         s_top += 5.0
                 # Coverage / arrears
                 if any(k in q_low for k in ["nợ", "chốt sổ", "bắt buộc", "nước ngoài", "đối tượng"]):
@@ -712,7 +767,7 @@ class EvidenceSelector:
             elif (doc_id, art_num) in {("ND_12_2022", 10), ("ND_283_2026", 16)}:
                 s_top += 1.0
         elif issue.topic == "salary":
-            if doc_id == "VBHN_18_2026" and art_num and 90 <= art_num <= 104:
+            if doc_id == "VBHN_18_2026" and art_int is not None and 90 <= art_int <= 104:
                 s_top += 1.0
         elif issue.topic == "overtime":
             if doc_id == "VBHN_18_2026" and art_num == 107:
@@ -722,13 +777,15 @@ class EvidenceSelector:
             elif doc_id == "ND_145_2020" and art_num in [55, 60]:
                 s_top += 1.0
         elif issue.topic == "annual_leave":
-            if doc_id == "VBHN_18_2026" and art_num in [111, 112, 113, 114, 115]:
-                s_top += 1.5
+            if doc_id == "VBHN_18_2026" and art_num in (113, 114):
+                s_top += SCORE_STRONG
+            elif doc_id == "ND_145_2020" and art_num in (65, 66):
+                s_top += SCORE_NUDGE
         elif issue.topic == "discipline":
-            if doc_id == "VBHN_18_2026" and art_num and 117 <= art_num <= 128:
+            if doc_id == "VBHN_18_2026" and art_int is not None and 117 <= art_int <= 128:
                 s_top += 1.5
         elif issue.topic == "contract":
-            if doc_id == "VBHN_18_2026" and art_num and 13 <= art_num <= 40:
+            if doc_id == "VBHN_18_2026" and art_int is not None and 13 <= art_int <= 40:
                 s_top += 1.0
 
         # Semantic Incompatibility Rules (Generic Event-Based - Phase 5H.3)
@@ -737,7 +794,7 @@ class EvidenceSelector:
 
         # 1. Occupational Accident vs Ordinary Sickness
         if any(ev in ["OCCUPATIONAL_ACCIDENT", "WORKPLACE_INJURY"] for ev in query_events) and "ORDINARY_SICKNESS" not in query_events:
-            if chunk_event == "ORDINARY_SICKNESS" or (doc_id == "VBHN_58_2025" and art_num in [24, 25, 26, 27, 28, 29]) or "ốm đau" in art_title.lower():
+            if chunk_event == "ORDINARY_SICKNESS" or "ốm đau" in art_title.lower():
                 s_top += SCORE_DOMINANT * -1.25  # -10.0 penalty
 
         # 2. Ordinary Sickness vs Occupational Accident
@@ -975,7 +1032,9 @@ class EvidenceSelector:
             )
         )
 
-        if "contract_definition" in issue.qualifiers or "quan hệ lao động thực tế" in issue.raw_query.lower() or "điều 13" in issue.raw_query.lower():
+        cites_labor_definition = re.search(r"\bđiều\s+13\s+(?:của\s+)?(?:bộ luật lao động|bllđ)\b",
+                                          issue.raw_query, re.IGNORECASE)
+        if "contract_definition" in issue.qualifiers or "quan hệ lao động thực tế" in issue.raw_query.lower() or cites_labor_definition:
             if doc_id == "VBHN_18_2026" and art_num == 13 and cl_num == 1:
                 s_qual += 8.5
         elif is_de_facto_relationship_dispute:
@@ -1238,7 +1297,7 @@ class EvidenceSelector:
             if (doc_id == "ND_283_2026" and art_num in [32, 33, 34]) or (doc_id == "ND_12_2022" and art_num in [22, 23]):
                 s_qual += 6.0
 
-        # Mandatory social insurance for contracts >= 1 month (BLLĐ Điều 168k1, Luật BHXH Điều 2k1a, Điều 21)
+        # Mandatory social insurance for contracts >= 1 month (BLLĐ Điều 168k1, Luật BHXH Điều 2k1a, Điều 13)
         if "mandatory_insurance_1_month" in issue.qualifiers or (any(k in issue.raw_query.lower() for k in ["từ 01 tháng", "từ 1 tháng"]) and "đóng bảo hiểm" in issue.raw_query.lower()):
             if doc_id == "VBHN_18_2026" and art_num == 168:
                 if cl_num == 1 or cid == "VBHN_18_2026#d168-k1":
@@ -1252,7 +1311,7 @@ class EvidenceSelector:
                     s_qual += 18.0  # HĐLĐ từ 01 tháng bắt buộc tham gia
                 else:
                     s_qual += 12.0
-            elif doc_id == "VBHN_58_2025" and art_num == 21:
+            elif doc_id == "VBHN_58_2025" and art_num == 13:
                 s_qual += 16.0  # Trách nhiệm của người sử dụng lao động
             elif (doc_id == "ND_283_2026" and art_num in [43, 44]) or (doc_id == "ND_12_2022" and art_num == 39):
                 s_qual += 12.0  # Xử phạt hành vi trốn đóng / chậm đóng BHXH
@@ -1358,6 +1417,17 @@ class EvidenceSelector:
                 s_top += SCORE_DOMINANT
             if doc_id == "VBHN_18_2026" and art_num == 16:
                 s_top += SCORE_HARD_SUPPRESS
+
+        if "CONTRACT_APPENDIX" in query_events:
+            if doc_id == "VBHN_18_2026" and art_num in [22, 33]:
+                s_top += SCORE_DOMINANT
+            if "DISCIPLINE_AND_BONUS" not in query_events and doc_id == "VBHN_18_2026" and art_num == 124:
+                s_top += SCORE_HARD_SUPPRESS
+
+        if "INTERNAL_RULE_REGISTRATION" in query_events:
+            from rag.internal_rules import evidence_ids
+            if cid in evidence_ids(issue.raw_query):
+                s_top += SCORE_DOMINANT
 
         # 10. Multiple labor contracts (Điều 19 Bộ luật Lao động 2019)
         if "MULTIPLE_CONTRACTS" in query_events or "MULTIPLE_CONTRACTS_PERMISSION" in req_roles_set:
@@ -1576,11 +1646,145 @@ class EvidenceSelector:
                 s_spec -= 3.0
 
         # Case: User asks about agreement to continue working after retirement age ("thỏa thuận tiếp tục làm việc")
-        if any(k in issue.raw_query.lower() for k in ["tiếp tục làm việc", "thỏa thuận", "cao tuổi"]) and any(k in issue.raw_query.lower() for k in ["sau khi đủ tuổi", "nghỉ hưu", "tuổi hưu"]):
+        q_raw_low = issue.raw_query.lower()
+        if any(k in q_raw_low for k in ["tiếp tục làm việc", "thỏa thuận", "cao tuổi"]) and any(k in q_raw_low for k in ["sau khi đủ tuổi", "nghỉ hưu", "tuổi hưu"]):
             if "tiếp tục làm việc" in c_lower or "tuổi cao hơn" in art_title.lower() or (doc_id == "ND_135_2020" and art_num == 6):
                 s_spec += 8.0
             elif art_num == 169:
                 s_spec -= 5.0  # General retirement age formula does not govern elderly post-retirement work
+
+        # Minimum wage queries (ND_293_2025): boost statutory rate table (Điều 3 Khoản 1)
+        # and suppress unrelated labor-subcontracting Điều 56 BLLĐ.
+        art_int_spec = statutory_num_int(art_num)
+        q_events_spec = set(getattr(issue, "legal_events", []) or [])
+        if any(k in q_raw_low for k in ["lương tối thiểu", "mức lương tối thiểu", "tối thiểu vùng"]):
+            if cid == "ND_293_2025#d3-k1" or (doc_id == "ND_293_2025" and art_num == 3 and cl_num == 1):
+                s_spec += 9.0
+            elif doc_id == "ND_293_2025" and art_num in [3, 4]:
+                s_spec += 4.5
+            elif doc_id == "VBHN_18_2026" and art_num == 91 and any(
+                k in q_raw_low for k in ["là gì", "thế nào", "xác định", "điều chỉnh", "quy định", "căn cứ"]
+            ):
+                s_spec += 6.5
+            elif doc_id == "VBHN_18_2026" and art_num == 56 and "thuê lại lao động" not in q_raw_low:
+                s_top += SCORE_HARD_SUPPRESS
+
+        # Minor workers (<15 and 15-18, Điều 143-147 BLLĐ)
+        is_minor_u15 = (
+            "UNDER_15_WORKER" in q_events_spec
+            or bool(re.search(r"\b1[0-4]\s*tuổi\b|(?:dưới|chưa\s+đủ|chưa\s+đến)\s+15\s*tuổi|<\s*15\s*tuổi", q_raw_low))
+        )
+        is_minor_15_18 = (
+            "MINOR_WORKER" in q_events_spec
+            or any(
+                k in q_raw_low
+                for k in [
+                    "15 tuổi",
+                    "16 tuổi",
+                    "17 tuổi",
+                    "dưới 18 tuổi",
+                    "chưa đủ 18 tuổi",
+                    "lao động chưa thành niên",
+                    "người chưa thành niên",
+                    "chưa thành niên",
+                    "thuê các cháu học sinh",
+                    "thuê học sinh",
+                    "các cháu học sinh",
+                ]
+            )
+        )
+        if is_minor_u15 or is_minor_15_18:
+            if doc_id == "VBHN_18_2026" and art_int_spec is not None and 143 <= art_int_spec <= 147:
+                s_top += 7.5
+                if is_minor_u15 and art_num in [145, 146]:
+                    s_spec += 5.5
+                elif art_num in [143, 144, 145, 146, 147]:
+                    s_spec += 4.5
+            elif is_minor_u15 and doc_id == "VBHN_18_2026" and art_num in [107, 108]:
+                s_top -= 8.0
+            elif doc_id == "VBHN_18_2026" and art_num == 5 and "từ chối" not in q_raw_low:
+                s_top -= 6.0
+
+        # Domestic workers (Điều 161-165 BLLĐ, Điều 89 NĐ 145/2020)
+        if any(k in q_raw_low for k in ["giúp việc gia đình", "lao động giúp việc", "người giúp việc"]) or "DOMESTIC_WORKER" in q_events_spec:
+            if (doc_id == "VBHN_18_2026" and art_int_spec is not None and 161 <= art_int_spec <= 165) or (
+                doc_id == "ND_145_2020" and art_num in [89, 90, 91]
+            ):
+                s_top += 7.0
+                if any(k in q_raw_low for k in ["nghỉ việc", "chấm dứt", "báo trước", "thôi việc"]) and (
+                    (doc_id == "VBHN_18_2026" and art_num == 162) or (doc_id == "ND_145_2020" and art_num == 89)
+                ):
+                    s_spec += 5.0
+
+        # Elderly workers multiple fixed-term contracts (Điều 148-149 & Điều 20k2c BLLĐ)
+        if (
+            "cao tuổi" in affirmative_retirement_text(q_raw_low)
+            or "ELDERLY_WORKER" in q_events_spec
+            or (
+                any(k in affirmative_retirement_text(q_raw_low) for k in ["đủ tuổi nghỉ hưu", "hưởng lương hưu", "đã nghỉ hưu", "nghỉ hưu", "62 tuổi", "60 tuổi", "63 tuổi", "65 tuổi"])
+                and any(k in q_raw_low for k in ["ký hợp đồng", "giao kết", "ký tiếp", "mấy lần", "nhiều lần", "xin đi làm", "đi làm lại", "hợp đồng"])
+            )
+        ):
+            if doc_id == "VBHN_18_2026" and art_num in [148, 149]:
+                s_spec += 8.5
+            elif cid == "VBHN_18_2026#d20-k2-c":
+                s_spec += 5.0
+
+        # Early return from maternity leave (Điều 139k4 BLLĐ + Điều 53k1 Luật BHXH)
+        if ("thai sản" in q_raw_low or "sinh con" in q_raw_low) and any(
+            k in q_raw_low
+            for k in ["đi làm trở lại", "đi làm lại", "đi làm sớm", "trở lại làm việc", "trước khi hết", "nghỉ được 4 tháng", "nghỉ 4 tháng"]
+        ):
+            if cid in {"VBHN_18_2026#d139-k4", "VBHN_58_2025#d53-k1"}:
+                s_spec += 9.0
+
+        # Nursing child < 12 months + overtime consent (Điều 137k1b + Điều 107 BLLĐ, suppress BHXH d58 — S097)
+        if (
+            re.search(r"nuôi\s+con(?:\s+nhỏ)?\s+(?:(?:dưới|chưa\s+đủ)\s+12\s+tháng|(?:[1-9]|10|11)\s+tháng(?:\s+tuổi)?)", q_raw_low)
+            and any(k in q_raw_low for k in ["làm thêm", "tăng ca"])
+        ):
+            if cid in {"VBHN_18_2026#d137-k1", "VBHN_18_2026#d137-k1-b", "VBHN_18_2026#d107-k2", "VBHN_18_2026#d107-k1"}:
+                s_spec += 9.0
+            elif doc_id == "VBHN_58_2025" and not any(k in q_raw_low for k in ["bhxh", "bảo hiểm xã hội", "trợ cấp", "dưỡng sức"]):
+                s_top += SCORE_HARD_SUPPRESS
+
+        # Employer unilateral termination after prolonged illness notice (Điều 36k1b + Điều 36k2c — S088)
+        if (
+            any(k in q_raw_low for k in ["điều trị", "ốm", "bệnh", "nằm viện", "tai nạn"])
+            and re.search(r"(?:công ty|doanh nghiệp|người sử dụng lao động|nsdlđ|sếp).{0,40}(?:đơn phương|chấm dứt|cho nghỉ)", q_raw_low)
+        ):
+            if cid in {"VBHN_18_2026#d36-k1-b", "VBHN_18_2026#d36-k2-c"}:
+                s_spec += 9.5
+            elif cid in {"VBHN_18_2026#d36-k2-a", "VBHN_18_2026#d36-k2-b"}:
+                s_spec -= 5.0
+
+        # Part-time union officer contract extension (Điều 177k4 + Điều 34k1 BLLĐ — S017)
+        if any(
+            k in q_raw_low
+            for k in [
+                "cán bộ công đoàn",
+                "ban chấp hành công đoàn",
+                "công đoàn không chuyên trách",
+                "chủ tịch công đoàn",
+                "phó chủ tịch công đoàn",
+                "ban lãnh đạo của tổ chức đại diện",
+                "tổ chức đại diện người lao động",
+            ]
+        ) and any(k in q_raw_low for k in ["hết hạn hợp đồng", "gia hạn", "chấm dứt", "nhiệm kỳ"]):
+            if cid == "VBHN_18_2026#d177-k4" or (doc_id == "VBHN_18_2026" and art_num == 177 and cl_num == 4):
+                s_spec += 11.0
+            elif cid == "VBHN_18_2026#d34-k1" or (doc_id == "VBHN_18_2026" and art_num == 34 and cl_num == 1):
+                s_spec += 6.5
+
+        # Emergency overtime & safety refusal (Điều 108 + Điều 5k1d BLLĐ + Điều 6k1đ Luật ATVSLĐ)
+        if any(k in q_raw_low for k in ["làm thêm", "tăng ca"]) and any(
+            k in q_raw_low
+            for k in ["trường hợp đặc biệt", "khẩn cấp", "thiên tai", "hỏa hoạn", "địch họa", "dịch bệnh", "sự cố", "an ninh quốc phòng"]
+        ):
+            if doc_id == "VBHN_18_2026" and art_num == 108:
+                s_spec += 9.0
+            elif cid in {"VBHN_18_2026#d5-k1-d", "L_84_2015#d6-k1-đ"}:
+                s_spec += 6.5
 
         # Total Weighted Score
         total = (
@@ -1639,6 +1843,31 @@ class EvidenceSelector:
         max_locked_blocks: int = 2,
     ) -> EvidenceSelectionResult:
         """Evaluates and locks the winning canonical evidence block(s) for a legal issue."""
+        if issue.applicability_time is None:
+            issue.applicability_time = query_event_time(issue.raw_query)
+        # Recover narrow statutory rules even if retrieval supplied only a
+        # misleading lexical match that the filters below must remove.
+        events = set(getattr(issue, "legal_events", []) or [])
+        seed_ids = []
+        if "CONTRACT_APPENDIX" in events:
+            seed_ids += ["VBHN_18_2026#d22-k2", "VBHN_18_2026#d33-k2"]
+        if "INTERNAL_RULE_REGISTRATION" in events:
+            from rag.internal_rules import evidence_ids
+            seed_ids += list(evidence_ids(issue.raw_query))
+        if "WORK_REASSIGNMENT_STOPPAGE" in events:
+            seed_ids += ["VBHN_18_2026#d29-k1", "VBHN_18_2026#d29-k4"]
+        if seed_ids:
+            from rag.context_builder import ContextBuilder
+
+            builder = ContextBuilder()
+            event_time = issue.applicability_time
+            candidate_chunks = list(candidate_chunks)
+            present = {str((c.get("metadata") or c).get("chunk_id")) for c in candidate_chunks}
+            for cid in seed_ids:
+                raw = builder._get_chunk_by_id(cid)
+                if raw and cid not in present and assess_source(raw, event_time)[0]:
+                    candidate_chunks.append(raw)
+                    present.add(cid)
         if not candidate_chunks:
             return EvidenceSelectionResult(
                 issue_id=issue.issue_id,
@@ -1651,6 +1880,18 @@ class EvidenceSelector:
                 is_ambiguous=True,
                 ambiguity_reason="No candidate evidence provided",
             )
+
+        # A pay-only question must not acquire a termination issue merely
+        # because Article 35 mentions unpaid wages. Explicit resignation and
+        # mixed questions retain those provisions.
+        events = set(getattr(issue, "legal_events", []) or [])
+        if "WAGE_AND_SALARY" in events and "TERMINATION" not in events:
+            candidate_chunks = [c for c in candidate_chunks if not (
+                str((c.get("metadata") or c).get("doc_id")) == "VBHN_18_2026"
+                and str((c.get("metadata") or c).get("article_number")) in {"34", "35", "36", "37", "39", "40", "41", "46", "47", "48"}
+            )]
+            if not candidate_chunks:
+                return self.select_evidence(issue, [])
 
         # 1. Score all candidates
         scored_list: List[ScoredEvidence] = []
@@ -1665,7 +1906,7 @@ class EvidenceSelector:
 
         # 2. Sibling Competition: Group by (doc_id, article_number)
         # When siblings exist, ensure the winner pulls ahead of sibling points/clauses
-        by_article: Dict[Tuple[str, Optional[int]], List[ScoredEvidence]] = {}
+        by_article: Dict[Tuple[str, Optional[Union[int, str]]], List[ScoredEvidence]] = {}
         for sc in scored_list:
             key = (sc.doc_id, sc.article_number)
             if key not in by_article:
@@ -1687,14 +1928,110 @@ class EvidenceSelector:
         second_score = scored_list[1].total_score if len(scored_list) > 1 else 0.0
         margin = best_score - second_score
 
-        # 4. Select top winning chunk(s)
+        # 4. Select top winning chunk(s) honoring max_locked_blocks & enumeration completeness
         locked_blocks: List[ScoredEvidence] = []
         selected_cids: List[str] = []
 
-        # Top winner
         winner = scored_list[0]
         locked_blocks.append(winner)
         selected_cids.append(winner.chunk_id)
+
+        q_low_sel = issue.raw_query.lower()
+        is_enum_query = any(
+            k in q_low_sel
+            for k in [
+                "quy định về",
+                "quy định như thế nào",
+                "những trường hợp nào",
+                "các trường hợp",
+                "có mấy hình thức",
+                "các hình thức",
+                "gồm những",
+                "điều kiện",
+                "thủ tục",
+                "quyền và nghĩa vụ",
+                "những việc nào",
+                "khi nào hết hiệu lực",
+            ]
+        )
+
+        if is_enum_query and winner.article_number is not None:
+            art_clauses = [
+                sc for sc in scored_list
+                if sc.doc_id == winner.doc_id
+                and sc.article_number == winner.article_number
+                and not sc.point
+                and sc.total_score > 0
+            ]
+            art_clauses.sort(key=lambda sc: statutory_sort_key(sc.clause_number))
+            enum_cap = max(max_locked_blocks, 8)
+            for sc in art_clauses:
+                if len(locked_blocks) >= enum_cap:
+                    break
+                if sc.chunk_id not in selected_cids:
+                    locked_blocks.append(sc)
+                    selected_cids.append(sc.chunk_id)
+        elif max_locked_blocks > 1:
+            eligible = []
+            for cand in scored_list[1:]:
+                if cand.chunk_id in selected_cids or cand.total_score < self.min_confidence:
+                    continue
+                same_article = (
+                    winner.article_number is not None
+                    and cand.doc_id == winner.doc_id
+                    and cand.article_number == winner.article_number
+                )
+                redundant_subpoint = (
+                    same_article
+                    and cand.clause_number == winner.clause_number
+                    and bool(cand.point)
+                    and not winner.point
+                )
+                if redundant_subpoint:
+                    continue
+                if (same_article and cand.total_score >= winner.total_score - 3.5) or (
+                    cand.total_score >= winner.total_score - 1.0
+                ):
+                    eligible.append(cand)
+            # Maximal marginal relevance within the qualified pool. Statutory role
+            # locks, enumerations and mandatory companions keep their own priority.
+            def terms(block: ScoredEvidence) -> set[str]:
+                return set(re.findall(r"\w+", block.content.casefold()))
+
+            term_sets = {c.chunk_id: terms(c) for c in [winner, *eligible]}
+            redundancy: dict[str, float] = dict.fromkeys(term_sets, 0.0)
+            while eligible and len(locked_blocks) < max_locked_blocks:
+                last = term_sets[locked_blocks[-1].chunk_id]
+                for candidate in eligible:
+                    cid = candidate.chunk_id
+                    tokens = term_sets[cid]
+                    overlap = len(tokens & last) / max(1, len(tokens | last))
+                    redundancy[cid] = max(redundancy[cid], overlap)
+                chosen = max(eligible, key=lambda c: c.total_score - redundancy[c.chunk_id])
+                locked_blocks.append(chosen)
+                selected_cids.append(chosen.chunk_id)
+                eligible.remove(chosen)
+
+        def _get_or_score_companion(target_cid: str) -> Optional[ScoredEvidence]:
+            existing = next((sc for sc in scored_list if sc.chunk_id == target_cid), None)
+            if existing is not None:
+                return existing
+            try:
+                from rag.context_builder import ContextBuilder
+
+                raw_chk = ContextBuilder()._get_chunk_by_id(target_cid)
+                if raw_chk:
+                    sc_new = self.score_candidate(
+                        issue=issue,
+                        chunk=raw_chk,
+                        retrieval_rank=len(scored_list),
+                        total_candidates=max(1, len(scored_list) + 1),
+                    )
+                    scored_list.append(sc_new)
+                    return sc_new
+            except Exception:
+                pass
+            return None
 
         # Statutory Bridge Enforcement:
         # If flight_crew special occupation, ensure BOTH BLLĐ Điều 35k1d and NĐ 145 Điều 7 are locked!
@@ -1838,11 +2175,11 @@ class EvidenceSelector:
                 locked_blocks.append(d2_k1a)
                 selected_cids.append(d2_k1a.chunk_id)
 
-            # 3. Lock VBHN_58_2025 Điều 21
-            d21 = next((sc for sc in scored_list if sc.doc_id == "VBHN_58_2025" and sc.article_number == 21), None)
-            if d21 and d21.chunk_id not in selected_cids:
-                locked_blocks.append(d21)
-                selected_cids.append(d21.chunk_id)
+            # 3. Employer obligations in the current social insurance law.
+            employer_duties = next((sc for sc in scored_list if sc.doc_id == "VBHN_58_2025" and sc.article_number == 13), None)
+            if employer_duties and employer_duties.chunk_id not in selected_cids:
+                locked_blocks.append(employer_duties)
+                selected_cids.append(employer_duties.chunk_id)
 
             # 4. Current sanction for evading mandatory social insurance.
             nd283_d44 = next((sc for sc in scored_list if sc.doc_id == "ND_283_2026" and sc.article_number == 44), None)
@@ -1976,7 +2313,244 @@ class EvidenceSelector:
                         covered_roles.update(getattr(best_for_role, "evidence_roles", []))
                         has_role_locks = True
 
-        is_statutory_pair = is_flight_crew or is_training_resp or is_training_refund or is_safety_refusal or is_mand_ins or is_uninsured_acc or is_multiple_contracts or is_prohibited_acts or is_discipline_sol or has_role_locks
+        # Companion Bridges for Minimum Wage (ND_293_2025#d3-k1), Early Maternity Return,
+        # Domestic Workers, Elderly Workers, Minor Workers, Union Officers, and Emergency Overtime
+        has_companion_bridge = False
+
+        # Contract amendments and stoppage pay have separate legal conditions.
+        # These exact sources must survive lexical matches on "6 months" or
+        # "different work"; the latter does not imply an employee resignation.
+        companions = []
+        if "CONTRACT_APPENDIX" in query_events:
+            companions += ["VBHN_18_2026#d22-k2", "VBHN_18_2026#d33-k2"]
+        if "INTERNAL_RULE_REGISTRATION" in query_events:
+            from rag.internal_rules import evidence_ids
+            companions += list(evidence_ids(issue.raw_query))
+        if "WORK_REASSIGNMENT_STOPPAGE" in query_events:
+            companions += ["VBHN_18_2026#d29-k1", "VBHN_18_2026#d29-k4"]
+        for cid in companions:
+            if "INTERNAL_RULE_REGISTRATION" in query_events:
+                from rag.context_builder import ContextBuilder
+                canonical = ContextBuilder()._get_chunk_by_id(cid)
+                if not canonical or not assess_source(canonical, issue.applicability_time)[0]:
+                    continue
+            companion = _get_or_score_companion(cid)
+            if companion and companion.chunk_id not in selected_cids:
+                locked_blocks.append(companion)
+                selected_cids.append(companion.chunk_id)
+                has_companion_bridge = True
+
+        # A reassignment rule is not the no-notice exception, and Article 40(1)
+        # is not the monetary liability rule in 40(2). Lock the exact provisions
+        # for each affected issue so sharing a context cannot silently borrow them.
+        if "MISASSIGNED_WORK_TERMINATION" in query_events:
+            for cid_mw in ["VBHN_18_2026#d35-k2-a", "VBHN_18_2026#d29-k1", "VBHN_18_2026#d40-k2"]:
+                mw_sc = _get_or_score_companion(cid_mw)
+                if mw_sc and mw_sc.chunk_id not in selected_cids:
+                    locked_blocks.append(mw_sc)
+                    selected_cids.append(mw_sc.chunk_id)
+                    has_companion_bridge = True
+
+        # A. Minimum Wage Table Companion (ND_293_2025#d3-k1 + VBHN_18_2026#d91):
+        # Always lock ND_293_2025#d3-k1 whenever an ND_293_2025 chunk (including locality appendix)
+        # is locked or query asks about minimum wage / vùng I-IV!
+        has_nd293_locked = any(b.doc_id == "ND_293_2025" or b.chunk_id.startswith("ND_293_2025") for b in locked_blocks)
+        asks_min_wage_sel = any(
+            k in q_low_sel
+            for k in ["lương tối thiểu", "mức lương tối thiểu", "tối thiểu vùng", "vùng i", "vùng ii", "vùng iii", "vùng iv"]
+        )
+        if has_nd293_locked or asks_min_wage_sel:
+            d3_k1_sc = _get_or_score_companion("ND_293_2025#d3-k1")
+            if d3_k1_sc and d3_k1_sc.chunk_id not in selected_cids:
+                locked_blocks.insert(0, d3_k1_sc)
+                selected_cids.insert(0, d3_k1_sc.chunk_id)
+                has_companion_bridge = True
+            # When general minimum-wage definition/principles are asked (S027), also lock Điều 91 BLLĐ
+            if any(k in q_low_sel for k in ["là gì", "thế nào", "xác định", "điều chỉnh", "quy định", "căn cứ"]):
+                for cid_d91 in ["VBHN_18_2026#d91-k1", "VBHN_18_2026#d91-k2", "VBHN_18_2026#d91-k3"]:
+                    d91_sc = _get_or_score_companion(cid_d91)
+                    if d91_sc and d91_sc.chunk_id not in selected_cids:
+                        locked_blocks.append(d91_sc)
+                        selected_cids.append(d91_sc.chunk_id)
+                        has_companion_bridge = True
+            if asks_min_wage_sel and "thuê lại lao động" not in q_low_sel:
+                locked_blocks = [b for b in locked_blocks if not (b.doc_id == "VBHN_18_2026" and b.article_number == 56)]
+                selected_cids = [b.chunk_id for b in locked_blocks]
+
+        # B. Early Return from Maternity Leave Companion (VBHN_18_2026#d139-k4 + VBHN_58_2025#d53-k1)
+        if maternity_return_timing(q_low_sel) == "early":
+            for cid_em in ["VBHN_18_2026#d139-k4", "VBHN_58_2025#d53-k1"]:
+                em_sc = _get_or_score_companion(cid_em)
+                if em_sc and em_sc.chunk_id not in selected_cids:
+                    locked_blocks.insert(0, em_sc)
+                    selected_cids.insert(0, em_sc.chunk_id)
+                    has_companion_bridge = True
+
+        # C. Part-time Union Officer Contract Extension (VBHN_18_2026#d177-k4 + VBHN_18_2026#d34-k1 — S017)
+        if any(
+            k in q_low_sel
+            for k in [
+                "cán bộ công đoàn",
+                "ban chấp hành công đoàn",
+                "công đoàn không chuyên trách",
+                "chủ tịch công đoàn",
+                "phó chủ tịch công đoàn",
+                "ban lãnh đạo của tổ chức đại diện",
+                "tổ chức đại diện người lao động",
+            ]
+        ) and any(k in q_low_sel for k in ["hết hạn hợp đồng", "gia hạn", "chấm dứt", "nhiệm kỳ"]):
+            for cid_u in ["VBHN_18_2026#d34-k1", "VBHN_18_2026#d177-k4"]:
+                u_sc = _get_or_score_companion(cid_u)
+                if u_sc and u_sc.chunk_id not in selected_cids:
+                    locked_blocks.insert(0, u_sc)
+                    selected_cids.insert(0, u_sc.chunk_id)
+                    has_companion_bridge = True
+
+        # D. Emergency Overtime & Safety Refusal (VBHN_18_2026#d108-k2 + VBHN_18_2026#d5-k1-d + L_84_2015#d6-k1-đ)
+        if any(k in q_low_sel for k in ["làm thêm", "tăng ca"]) and any(
+            k in q_low_sel
+            for k in ["trường hợp đặc biệt", "khẩn cấp", "thiên tai", "hỏa hoạn", "địch họa", "dịch bệnh", "sự cố", "an ninh quốc phòng"]
+        ):
+            em_ot_targets = ["VBHN_18_2026#d108", "VBHN_18_2026#d108-k1", "VBHN_18_2026#d108-k2", "VBHN_18_2026#d5-k1-d"]
+            if any(
+                k in q_low_sel
+                for k in ["nguy cơ", "đe dọa", "tính mạng", "sức khỏe", "nguy hiểm", "an toàn", "tai nạn", "sập"]
+            ):
+                em_ot_targets.append("L_84_2015#d6-k1-đ")
+            for cid_ot in em_ot_targets:
+                ot_sc = _get_or_score_companion(cid_ot)
+                if ot_sc and ot_sc.chunk_id not in selected_cids:
+                    locked_blocks.append(ot_sc)
+                    selected_cids.append(ot_sc.chunk_id)
+                    has_companion_bridge = True
+
+        # E. Elderly Workers Contract Renewal (VBHN_18_2026#d149-k1 + d148-k1 + d20-k2-c — S064)
+        if (
+            "cao tuổi" in affirmative_retirement_text(q_low_sel)
+            or "ELDERLY_WORKER" in query_events
+            or (
+                any(k in affirmative_retirement_text(q_low_sel) for k in ["đủ tuổi nghỉ hưu", "hưởng lương hưu", "đã nghỉ hưu", "nghỉ hưu", "62 tuổi", "60 tuổi", "63 tuổi", "65 tuổi"])
+                and any(k in q_low_sel for k in ["ký hợp đồng", "giao kết", "ký tiếp", "mấy lần", "nhiều lần", "xin đi làm", "đi làm lại", "hợp đồng"])
+            )
+        ):
+            for cid_eld in reversed(["VBHN_18_2026#d149-k1", "VBHN_18_2026#d148-k1", "VBHN_18_2026#d20-k2-c"]):
+                eld_sc = _get_or_score_companion(cid_eld)
+                if eld_sc and eld_sc.chunk_id not in selected_cids:
+                    locked_blocks.insert(0, eld_sc)
+                    selected_cids.insert(0, eld_sc.chunk_id)
+                    has_companion_bridge = True
+
+        # F. Domestic Workers (VBHN_18_2026#d162 + ND_145_2020#d89)
+        if any(k in q_low_sel for k in ["giúp việc gia đình", "lao động giúp việc", "người giúp việc"]) or "DOMESTIC_WORKER" in query_events:
+            dom_targets = ["VBHN_18_2026#d162-k1", "VBHN_18_2026#d162-k2"]
+            if any(k in q_low_sel for k in ["nghỉ việc", "chấm dứt", "báo trước", "thôi việc", "đuổi", "sa thải"]):
+                dom_targets.extend(["ND_145_2020#d89-k2", "ND_145_2020#d89-k4"])
+            if any(k in q_low_sel for k in ["bảo hiểm", "bhxh", "bhyt", "tiền lương", "ăn ở"]):
+                dom_targets.extend(["VBHN_18_2026#d163-k1", "VBHN_18_2026#d164-k1"])
+            for cid_dom in dom_targets:
+                dom_sc = _get_or_score_companion(cid_dom)
+                if dom_sc and dom_sc.chunk_id not in selected_cids:
+                    locked_blocks.append(dom_sc)
+                    selected_cids.append(dom_sc.chunk_id)
+                    has_companion_bridge = True
+
+        # G. Minor Workers (<15 vs 15-18, VBHN_18_2026#d143-147 — S060, S061)
+        has_u15_sel = (
+            "UNDER_15_WORKER" in query_events
+            or bool(re.search(r"\b1[0-4]\s*tuổi\b|(?:dưới|chưa\s+đủ|chưa\s+đến)\s+15\s*tuổi|<\s*15\s*tuổi", q_low_sel))
+        )
+        has_minor_sel = (
+            has_u15_sel
+            or "MINOR_WORKER" in query_events
+            or any(
+                k in q_low_sel
+                for k in [
+                    "học sinh",
+                    "chưa thành niên",
+                    "dưới 18 tuổi",
+                    "chưa đủ 18 tuổi",
+                    "15 tuổi",
+                    "16 tuổi",
+                    "17 tuổi",
+                ]
+            )
+        )
+        if has_minor_sel:
+            minor_targets: List[str] = [
+                "VBHN_18_2026#d145-k1",
+                "VBHN_18_2026#d145-k2",
+                "VBHN_18_2026#d145-k3",
+                "VBHN_18_2026#d143-k1",
+                "VBHN_18_2026#d144-k1",
+            ]
+            if any(k in q_low_sel for k in ["làm thêm", "tăng ca", "ban đêm", "thời giờ", "mấy giờ"]) or has_u15_sel:
+                minor_targets.insert(1, "VBHN_18_2026#d146-k1")
+            if any(k in q_low_sel for k in ["15", "16", "17", "dưới 18", "chưa thành niên", "cấm"]):
+                minor_targets.append("VBHN_18_2026#d147-k1")
+            if "từ chối" not in q_low_sel:
+                locked_blocks = [b for b in locked_blocks if not (b.doc_id == "VBHN_18_2026" and b.article_number == 5)]
+                selected_cids = [b.chunk_id for b in locked_blocks]
+            front_minor: List[ScoredEvidence] = []
+            for cid_m in minor_targets:
+                m_sc = _get_or_score_companion(cid_m)
+                if m_sc and m_sc.chunk_id not in selected_cids:
+                    front_minor.append(m_sc)
+                    selected_cids.append(m_sc.chunk_id)
+                    has_companion_bridge = True
+            if front_minor:
+                locked_blocks = front_minor + locked_blocks
+                selected_cids = [b.chunk_id for b in locked_blocks]
+
+        # H. Employer Unilateral Termination After Prolonged Illness Notice (VBHN_18_2026#d36-k1-b + d36-k2-c — S088)
+        has_illness_employer_term = (
+            any(b.chunk_id == "VBHN_18_2026#d36-k1-b" for b in locked_blocks)
+            or (
+                any(k in q_low_sel for k in ["điều trị", "ốm", "bệnh", "nằm viện", "tai nạn"])
+                and bool(re.search(r"(?:công ty|doanh nghiệp|người sử dụng lao động|nsdlđ|sếp).{0,40}(?:đơn phương|chấm dứt|cho nghỉ)", q_low_sel))
+            )
+        )
+        if has_illness_employer_term:
+            locked_blocks = [
+                b for b in locked_blocks
+                if b.chunk_id not in {"VBHN_18_2026#d36-k2-a", "VBHN_18_2026#d36-k2-b"}
+            ]
+            selected_cids = [b.chunk_id for b in locked_blocks]
+            for cid_ill in reversed(["VBHN_18_2026#d36-k1-b", "VBHN_18_2026#d36-k2-c", "VBHN_18_2026#d37-k1"]):
+                ill_sc = _get_or_score_companion(cid_ill)
+                if ill_sc and ill_sc.chunk_id not in selected_cids:
+                    locked_blocks.insert(0, ill_sc)
+                    selected_cids.insert(0, ill_sc.chunk_id)
+                    has_companion_bridge = True
+
+        # I. Nursing Child < 12 Months Overtime Consent (VBHN_18_2026#d137-k1 + d107-k2 — S097)
+        if (
+            re.search(r"nuôi\s+con(?:\s+nhỏ)?\s+(?:(?:dưới|chưa\s+đủ)\s+12\s+tháng|(?:[1-9]|10|11)\s+tháng(?:\s+tuổi)?)", q_low_sel)
+            and any(k in q_low_sel for k in ["làm thêm", "tăng ca"])
+            and not any(k in q_low_sel for k in ["bhxh", "bảo hiểm xã hội", "trợ cấp", "dưỡng sức"])
+        ):
+            locked_blocks = [b for b in locked_blocks if b.doc_id != "VBHN_58_2025"]
+            selected_cids = [b.chunk_id for b in locked_blocks]
+            for cid_nc in reversed(["VBHN_18_2026#d137-k1", "VBHN_18_2026#d107-k2"]):
+                nc_sc = _get_or_score_companion(cid_nc)
+                if nc_sc and nc_sc.chunk_id not in selected_cids:
+                    locked_blocks.insert(0, nc_sc)
+                    selected_cids.insert(0, nc_sc.chunk_id)
+                    has_companion_bridge = True
+
+        # Role-based rules may retain a definition or procedural bridge. Keep
+        # the independently retrieved governing provision in the answer context as well.
+        benefit = issue.requested_benefit
+        if benefit and max_locked_blocks > 0:
+            anchors = [sc for sc in scored_list if sc.raw_chunk.get("benefit_heading_rank")
+                       and benefit.compatibility(sc.raw_chunk) == 1
+                       and assess_source(sc.raw_chunk, issue.applicability_time)[0]]
+            if anchors:
+                primary = min(anchors, key=lambda sc: sc.raw_chunk["benefit_heading_rank"])
+                if not any((sc.doc_id, sc.article_number) == (primary.doc_id, primary.article_number) for sc in locked_blocks):
+                    locked_blocks.insert(0, primary)
+                    selected_cids.insert(0, primary.chunk_id)
+
+        is_statutory_pair = is_flight_crew or is_training_resp or is_training_refund or is_safety_refusal or is_mand_ins or is_uninsured_acc or is_multiple_contracts or is_prohibited_acts or is_discipline_sol or has_role_locks or has_companion_bridge
         is_ambiguous = (best_score < self.min_confidence) or (
             margin < self.min_margin
             and len(scored_list) > 1

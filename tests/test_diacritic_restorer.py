@@ -14,6 +14,7 @@ def restorer():
     return LegalDiacriticRestorer()
 
 
+@pytest.mark.local_data
 def test_disciplinary_actions_restoration(restorer):
     raw = "1. Khien trach. 2. Keo dai thoi han nang luong khong qua 06 thang. 3. Cach chuc. 4. Sa thai."
     expected = "1. Khiển trách. 2. Kéo dài thời hạn nâng lương không quá 06 tháng. 3. Cách chức. 4. Sa thải."
@@ -29,6 +30,7 @@ def test_currency_and_numbers_preservation(restorer):
     assert "Vùng I" in res
 
 
+@pytest.mark.local_data
 def test_administrative_fine_formula(restorer):
     raw = "Phat tien tu 10.000.000 dong den 20.000.000 dong doi voi nguoi su dung lao dong"
     res = restorer.restore_text(raw)
@@ -50,6 +52,7 @@ def test_account_vs_clause_citation_distinction(restorer):
     assert "quy định tại khoản 1 Điều này" in citation_res
 
 
+@pytest.mark.local_data
 def test_econtract_acronym_and_contract_restoration(restorer):
     raw = "giao ket hop dong lao dong dien tu tren Nen tang eContract"
     res = restorer.restore_text(raw)

@@ -12,23 +12,32 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # libgl1/libglib2.0-0: required by opencv (pulled in by rapidocr-onnxruntime).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 vietlabor \
+    && useradd --uid 10001 --gid vietlabor --create-home --home-dir /home/vietlabor --shell /usr/sbin/nologin vietlabor
 
 WORKDIR /app
 
 # CPU-only torch keeps the image ~2 GB smaller; embeddings/reranker run fine on
 # CPU, the heavy LLM work happens in the Ollama container.
-RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.0.0"
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.0.0"
 
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY --chown=vietlabor:vietlabor . .
+
+RUN mkdir -p /app/storage /hf-cache /home/vietlabor/.streamlit \
+    && install -d -m 0700 /home/vietlabor/.local/state/VietLaborAI \
+    && chown -R vietlabor:vietlabor /app /hf-cache /home/vietlabor
 
 # Inside the container the app must listen on all interfaces; docker-compose
 # still publishes it on 127.0.0.1 only.
-ENV VIETLABOR_HOST=0.0.0.0 \
+ENV HOME=/home/vietlabor \
+    VIETLABOR_HOST=0.0.0.0 \
     VIETLABOR_PORT=8501
+
+USER vietlabor
 
 EXPOSE 8501
 

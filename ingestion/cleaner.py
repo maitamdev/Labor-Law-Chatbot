@@ -23,6 +23,7 @@ STRUCTURAL_HEADING_REGEX = re.compile(
     r"|CHƯƠNG\s+[IVXLCDM\d]+"
     r"|Mục\s+\d+"
     r"|MỤC\s+\d+"
+    r"|PHỤ\s+LỤC(?:\s+(?:SỐ\s+)?(?:[IVXLCDM]+|\d+))?\s*$"
     r"|THÔNG\s+TƯ"
     r"|NGHỊ\s+ĐỊNH"
     r"|LUẬT"
@@ -44,13 +45,10 @@ STRUCTURAL_PREFIX_REGEX = re.compile(
     r"|Mục\s+\d+"
     r"|MỤC\s+\d+"
     r"|Muc\s+\d+"
-    r"|Điều\s+\d+[a-z]?"
-    r"|ĐIỀU\s+\d+[a-z]?"
-    r"|Dieu\s+\d+[a-z]?"
-    r"|Điu\s+\d+[a-z]?"
-    r"|\d+\.\s+"
-    r"|[a-zđ]\)\s+"
-    r"|[a-zđ]\d+\)\s+"
+    r"|PHỤ\s+LỤC\b"
+    r"|(?:Điều|ĐIỀU|Dieu|DIEU|Điu|ĐIU)\s*\d+[a-zđ]?(?:\.\d*)?"
+    r"|[1-9]\d{0,2}[a-zđ]?\.(?:[1-9]\d?)?\s+"
+    r"|[a-zđ]\d*\)(?:[1-9]\d?)?\s+"
     r"|THÔNG\s+TƯ"
     r"|NGHỊ\s+ĐỊNH"
     r"|LUẬT"
@@ -76,6 +74,17 @@ DIGITAL_SIGNATURE_REGEX = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
+_GAZETTE_SIGNATURE_DETAILS = re.compile(
+    r"(?:Ký\s+bởi:\s*Cổng\s+Thông\s+tin\s+điện\s+tử\s+Chính\s+phủ\s+)?"
+    r"Email:\s*thongtinchinhphu@chinhphu\.vn\s+Cơ\s+quan:\s*Văn\s+phòng\s+Chính\s+phủ\s+"
+    r"Thời\s+gian\s+ký:\s*\d{1,2}[./-]\d{1,2}[./-]\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*[+-]\d{2}:\d{2}",
+    re.I,
+)
+
+
+def strip_gazette_signature_details(text: str) -> str:
+    """Also handle older chunks whose signature's first line has already been removed."""
+    return _GAZETTE_SIGNATURE_DETAILS.sub("", text).strip() if "thongtinchinhphu@" in text.lower() else text
 
 
 class TextCleaner:
@@ -93,7 +102,7 @@ class TextCleaner:
         text = unicodedata.normalize("NFC", text)
 
         # 2. Strip digital signature blocks
-        text = DIGITAL_SIGNATURE_REGEX.sub("", text)
+        text = DIGITAL_SIGNATURE_REGEX.sub("", strip_gazette_signature_details(text))
 
         # 3. Normalize non-standard whitespaces (NBSP, zero-width space, etc.)
         text = text.replace("\xa0", " ").replace("\u200b", "").replace("\ufeff", "")
@@ -145,6 +154,9 @@ class TextCleaner:
             filename=page.filename,
             page_number=page.page_number,
             text=cleaned_str,
+            ocr_confidence=page.ocr_confidence,
+            needs_review=page.needs_review,
+            low_confidence_pages=page.low_confidence_pages,
         )
 
     def _safe_unwrap_lines(self, lines: list[str]) -> str:
@@ -180,7 +192,7 @@ class TextCleaner:
                 # If current line is an article heading (starts with Điều \d+\.):
                 # Only merge if the title was wrapped across lines (curr ends with , / ; / - or next_line starts with lowercase).
                 # If next_line starts with an uppercase letter or clause number, DO NOT merge.
-                if re.match(r"^\s*(?:Điều|ĐIỀU|Dieu|DIEU)\s+\d+[a-đ]?\.", curr, re.IGNORECASE):
+                if re.match(r"^\s*(?:Điều|ĐIỀU|Dieu|DIEU)\s+\d+[a-zđ]?\.(?:\d+)?", curr, re.IGNORECASE):
                     if not (curr.endswith((",", ";", "-")) or (next_line and next_line[0].islower())):
                         break
 

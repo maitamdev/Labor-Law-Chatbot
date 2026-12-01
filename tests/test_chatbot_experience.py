@@ -204,7 +204,7 @@ def test_graph_online_adds_penalty_chunk_as_citable_evidence(monkeypatch):
     r = _make_retriever(graph, base, store)
     monkeypatch.setattr("rag.hybrid_retriever.HybridRetriever.retrieve", lambda self, **kw: [dict(c) for c in base])
 
-    out = r.retrieve("công ty giữ bằng gốc bị phạt", top_k=5)
+    out = r.retrieve("ngày 09/09/2026 công ty giữ bằng gốc bị phạt", top_k=5)
     ids = [c["chunk_id"] for c in out]
     assert "ND12#d9-k2" in ids                       # graph neighbour pulled in
     assert "MISSING#x" not in ids                    # never invent chunks outside the corpus
@@ -212,14 +212,22 @@ def test_graph_online_adds_penalty_chunk_as_citable_evidence(monkeypatch):
     assert added["retrieval_source"] == "graph" and added["graph_relation"] == "PENALIZES"
     assert r.last_graph_expansion == 1
     assert graph.calls and {"doc_id": "VBHN_18_2026", "number": 17} in graph.calls[0]
+    # The same graph edge remains in Neo4j after the penalty decree expires.
+    current = r.retrieve("ngày 10/09/2026 công ty giữ bằng gốc bị phạt", top_k=5)
+    assert "ND12#d9-k2" not in {c["chunk_id"] for c in current}
 
 
-def test_chain_uses_graph_retriever_by_default():
-    import inspect
+def test_chain_uses_graph_retriever_by_default(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
 
     from rag import chain as chain_mod
-    src = inspect.getsource(chain_mod.VietLaborRAGChain.__init__)
-    assert "HybridGraphRetriever(" in src
+    retriever = SimpleNamespace(bm25_retriever=SimpleNamespace())
+    factory = Mock(return_value=retriever)
+    monkeypatch.setattr(chain_mod, "HybridGraphRetriever", factory)
+    chain = chain_mod.VietLaborRAGChain()
+    factory.assert_called_once_with(index_version="v3")
+    assert chain.hybrid_retriever is retriever
 
 
 @pytest.mark.ollama

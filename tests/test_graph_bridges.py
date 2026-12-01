@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 
+import pytest
+
 from config.settings import PRODUCTION_CORPUS_PATH
 from graph.schema import DEFAULT_STATUTORY_BRIDGES, LegalRelationType
 
@@ -23,6 +25,7 @@ def _corpus_index():
     return articles, status
 
 
+@pytest.mark.local_data
 def test_bridges_reference_existing_articles():
     articles, _ = _corpus_index()
     for bridge in DEFAULT_STATUTORY_BRIDGES:
@@ -32,6 +35,7 @@ def test_bridges_reference_existing_articles():
             assert art in articles.get(doc_id, set()), f"{doc_id} Điều {art} not in corpus ({bridge['description']})"
 
 
+@pytest.mark.local_data
 def test_bridges_never_use_repealed_documents():
     _, status = _corpus_index()
     for bridge in DEFAULT_STATUTORY_BRIDGES:

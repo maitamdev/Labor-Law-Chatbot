@@ -6,6 +6,8 @@ and HybridGraphRetriever instantiation.
 """
 from __future__ import annotations
 
+import pytest
+
 from graph.connector import Neo4jConnector
 from graph.cypher_templates import CypherTemplates
 from graph.retriever import LegalGraphRetriever
@@ -95,6 +97,7 @@ def test_format_graph_context():
     assert "120 ngày" in formatted
 
 
+@pytest.mark.local_data
 def test_automated_statutory_references_extraction():
     """Verify automated extraction of intra- and inter-document REFERENCES from corpus."""
     from graph.builder import KnowledgeGraphBuilder

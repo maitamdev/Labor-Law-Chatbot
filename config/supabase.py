@@ -3,10 +3,25 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
+
+
+def _check_endpoint(value: str, setting: str) -> None:
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ValueError(f"{setting} không hợp lệ.") from None
+    if (not host or port == 0 or parsed.username is not None or parsed.password is not None
+            or re.search(r"[\x00-\x20\x7f\\?#]", value)):
+        raise ValueError(f"{setting} không hợp lệ.")
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and host in {"localhost", "127.0.0.1", "::1"}):
+        raise ValueError(f"{setting} phải sử dụng HTTPS, trừ địa chỉ cục bộ.")
 
 
 @dataclass(frozen=True)
@@ -27,6 +42,8 @@ class SupabaseConfig:
         if path.exists():
             with path.open("rb") as handle:
                 values = tomllib.load(handle).get("supabase", {})
+            if not isinstance(values, dict):
+                raise ValueError("Cấu hình Supabase không hợp lệ.")
 
         def read(key, default=""):
             return os.getenv(key, str(values.get(key, default))).strip()
@@ -38,11 +55,6 @@ class SupabaseConfig:
             read("APP_PUBLIC_URL", cls.public_url).rstrip("/"),
         )
         if result.url:
-            parsed = urlsplit(result.url)
-            if parsed.scheme != "https" and not (
-                parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1"}
-            ):
-                raise ValueError("SUPABASE_URL phải sử dụng HTTPS (ngoại trừ Supabase cục bộ).")
-            if parsed.username or parsed.password or parsed.query or parsed.fragment:
-                raise ValueError("SUPABASE_URL không hợp lệ.")
+            _check_endpoint(result.url, "SUPABASE_URL")
+            _check_endpoint(result.public_url, "APP_PUBLIC_URL")
         return result

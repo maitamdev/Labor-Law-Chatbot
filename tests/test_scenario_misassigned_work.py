@@ -44,6 +44,7 @@ def test_misassigned_work_termination_scenario(chain):
     assert "KHÔNG phải bồi thường" in answer or "không phải bồi thường" in answer.lower()
 
 
+@pytest.mark.local_data
 def test_misassigned_exception_survives_priority_context_budget():
     from rag.context_builder import ContextBuilder
     from rag.issue_decomposer import IssueDecomposer

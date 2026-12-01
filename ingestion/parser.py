@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from typing import Any, Optional
 
 from ingestion.schemas import LegalChunk, PageText
@@ -11,6 +12,16 @@ logger = logging.getLogger(__name__)
 # ==============================================================================
 # CENTRALIZED REGEX PATTERNS FOR VIETNAMESE LEGAL STRUCTURES
 # ==============================================================================
+
+_CLAUSE_BODY_START = (
+    r"A-ZĐÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊ"
+    r"ÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴ"
+    r"\"“'(\["
+)
+
+_APPENDIX_ROMAN = (
+    r"(?:XX|XIX|XVIII|XVII|XVI|XV|XIV|XIII|XII|XI|IX|VIII|VII|VI|IV|III|II|I|V|X)"
+)
 
 # Part / Phần: "PHẦN THỨ NHẤT", "PHẦN I", "PHẦN 1"
 PART_PATTERN = re.compile(
@@ -30,14 +41,19 @@ SECTION_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Article / Điều: "Điều 25.", "Điều 25a.", "Điều 1.", "Dieu 1." (Must have period after article number)
+# Article / Điều: "Điều 25.", "Điều 25a.", "Điều 21a.15 Title" (group 1 = number, group 2 = clean title)
 ARTICLE_PATTERN = re.compile(
-    r"^\s*(?:Điều|ĐIỀU|Dieu|DIEU)\s+(\d+[a-đ]?)\.\s*(.*)$",
+    r"^\s*(?:Điều|ĐIỀU|Dieu|DIEU)\s+(\d+[a-zA-ZđĐ]?)\.(?:[1-9]\d?(?=\s))?\s*(.*)$",
 )
 
-# Unspaced OCR fallback heading: "Dieu105.", "Dieu107.", "Điều11." (Must have period after digits)
+# Unspaced OCR fallback heading: "Dieu105.", "Dieu21a.", "Điều11."
 ARTICLE_FALLBACK_PATTERN = re.compile(
-    r"^\s*(?:Điều|ĐIỀU|Dieu|DIEU)(\d+[a-đ]?)\.\s*(.*)$",
+    r"^\s*(?:Điều|ĐIỀU|Dieu|DIEU)(\d+[a-zA-ZđĐ]?)\.(?:[1-9]\d?(?=\s))?\s*(.*)$",
+)
+
+# Extracts VBHN footnote attached to an article number, e.g. "Điều 21a.15 Quyền..." -> group(2) == "15"
+ARTICLE_FOOTNOTE_PATTERN = re.compile(
+    r"^\s*(?:Điều|ĐIỀU|Dieu|DIEU)\s*(\d+[a-zA-ZđĐ]?)\.([1-9]\d?)(?=\s)\s*(.*)$",
 )
 
 # Maximum expected articles per document to guard against citations becoming false articles
@@ -65,30 +81,85 @@ DOC_MAX_ARTICLES: dict[str, int] = {
     'VBHN_06_BNV_2026': 30,
 }
 
-
-
-# Clause / Khoản: "1. ", "2. ", "10. "
+# Clause / Khoản: "1. ", "8a. ", and VBHN superscript footnotes "8a.55 ", "3.33 ", "1.76 ", "2.3 "
+# Group 1 = clause number ("1", "8a"), Group 2 = clean clause body without leading footnote digits.
 CLAUSE_PATTERN = re.compile(
-    r"^\s*(\d+)\.\s+(.*)$",
+    rf"^\s*([1-9]\d{{0,2}}[a-zA-ZđĐ]?)\.(?:[1-9]\d?(?=\s+[{_CLAUSE_BODY_START}]))?\s+(.*)$",
 )
 
-# Point / Điểm: "a) ", "b) ", "đ) ", "b1) ", "b2) "
+CLAUSE_FOOTNOTE_PATTERN = re.compile(
+    rf"^\s*([1-9]\d{{0,2}}[a-zA-ZđĐ]?)\.([1-9]\d?)(?=\s+[{_CLAUSE_BODY_START}])\s+(.*)$",
+)
+
+# Point / Điểm: "a) ", "b) ", "đ) ", "b1) ", and VBHN footnoted points "a)15 "
 POINT_PATTERN = re.compile(
-    r"^\s*([a-zđĐ]\d?)\)\s+(.*)$",
+    rf"^\s*([a-zđĐ]\d?)\)(?:[1-9]\d?(?=\s+[{_CLAUSE_BODY_START}]))?\s+(.*)$",
 )
 
-# Appendix / Phụ lục
+POINT_FOOTNOTE_PATTERN = re.compile(
+    rf"^\s*([a-zđĐ]\d?)\)([1-9]\d?)(?=\s+[{_CLAUSE_BODY_START}])\s+(.*)$",
+)
+
+# Appendix / Phụ lục: matches "Phụ lục", "Phụ lục I", "Phụ lục VI", "Phụ lục số 02" without eating "D" from "DANH MỤC"
 APPENDIX_PATTERN = re.compile(
-    r"^\s*(PHỤ\s+LỤC\s+[IVXLCDM\d]*)\.?\s*(.*)$",
+    rf"^\s*(PHỤ\s+LỤC(?:\s+(?:SỐ\s+)?(?:{_APPENDIX_ROMAN}|\d+))?)\b[.:–—\-]*\s*(.*)$",
     re.IGNORECASE,
 )
+
+# Editorial consolidation footnote lines at the bottom of VBHN pages
+VBHN_EDITORIAL_FOOTNOTE_PATTERN = re.compile(
+    r"^\s*(\d{1,3})\s+((?:Điều|Khoản|Điểm|Mục|Chương|Cụm\s+từ|Đoạn)\s+này\s+được\s+(?:sửa\s+đổi|bổ\s+sung|bãi\s+bỏ)\b.*)$",
+    re.IGNORECASE,
+)
+
+APPENDIX_SOFT_MAX_CHARS = 2400
+APPENDIX_HARD_MAX_CHARS = 4000
+
+
+def slugify_legal_id(text: str) -> str:
+    """Transliterates Vietnamese text to an ASCII hyphenated slug (NFKD + đ->d)."""
+    transliterated = text.replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFKD", transliterated)
+    ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"[^a-zA-Z0-9]+", "-", ascii_text.lower()).strip("-")
+
+
+def _split_long_locality_line(line: str, max_chars: int = 3600) -> list[str]:
+    """Splits an overlong locality/commune list line at `; ` or `, ` boundaries without cutting mid-commune."""
+    if len(line) <= max_chars:
+        return [line]
+
+    segments: list[str] = []
+    remaining = line.strip()
+    while len(remaining) > max_chars:
+        window = remaining[:max_chars]
+        cut_idx = window.rfind("; ")
+        sep_len = 2
+        if cut_idx < max_chars // 3:
+            cut_idx = window.rfind(", ")
+            sep_len = 2
+        if cut_idx < max_chars // 3:
+            cut_idx = window.rfind(" ")
+            sep_len = 1
+        if cut_idx <= 0:
+            cut_idx = max_chars
+            sep_len = 0
+
+        head = remaining[: cut_idx + (1 if sep_len == 2 else 0)].strip()
+        if head:
+            segments.append(head)
+        remaining = remaining[cut_idx + sep_len :].strip()
+
+    if remaining:
+        segments.append(remaining)
+    return segments
 
 
 class LegalParser:
     """Deterministic, rule-based legal parser using a line-based state machine.
-    
+
     Parses hierarchical Vietnamese legal texts into LegalChunk objects:
-    Part -> Chapter -> Section -> Article -> Clause -> Point.
+    Part -> Chapter -> Section -> Article -> Clause -> Point (and Hierarchical Appendices).
     """
 
     def __init__(self, doc_metadata: Optional[dict[str, Any]] = None):
@@ -104,14 +175,18 @@ class LegalParser:
         source_file = self.doc_metadata.get("filename") or pages[0].filename
         document_no = self.doc_metadata.get("document_no")
         document_type = self.doc_metadata.get("document_type")
+        source_role = self.doc_metadata.get("source_role")
         issuer = self.doc_metadata.get("issuer")
         official_source = self.doc_metadata.get("official_source")
         signer = self.doc_metadata.get("signer")
+        issued_date = self.doc_metadata.get("issued_date")
         effective_from = self.doc_metadata.get("effective_from")
         effective_to = self.doc_metadata.get("effective_to")
         status = self.doc_metadata.get("status", "CURRENT")
         scope_tier = self.doc_metadata.get("scope_tier", "core")
         domain = self.doc_metadata.get("domain", "CORE_LABOR")
+        corpus_scope = self.doc_metadata.get("corpus_scope")
+        covered_domain = self.doc_metadata.get("covered_domain")
         amends = self.doc_metadata.get("amends")
         amended_by = self.doc_metadata.get("amended_by")
         replaces = self.doc_metadata.get("replaces")
@@ -122,6 +197,16 @@ class LegalParser:
         text_source_url = self.doc_metadata.get("text_source_url") or official_source
         extraction_timestamp = self.doc_metadata.get("extraction_timestamp")
 
+        doc_low_conf_pages: set[int] = set()
+        raw_meta_low_pages = self.doc_metadata.get("low_confidence_pages")
+        if isinstance(raw_meta_low_pages, (list, tuple, set)):
+            doc_low_conf_pages.update(int(p) for p in raw_meta_low_pages)
+        for p in pages:
+            if p.needs_review or (p.ocr_confidence is not None and p.ocr_confidence < 0.50):
+                doc_low_conf_pages.add(p.page_number)
+            if p.low_confidence_pages:
+                doc_low_conf_pages.update(int(x) for x in p.low_confidence_pages)
+
         # State machine variables
         current_part: Optional[str] = None
         current_chapter: Optional[str] = None
@@ -131,7 +216,16 @@ class LegalParser:
         current_article_title: Optional[str] = None
         current_clause_number: Optional[str] = None
         current_point: Optional[str] = None
+
+        current_article_footnote: Optional[str] = None
+        current_clause_footnote: Optional[str] = None
+        current_point_footnote: Optional[str] = None
+        footnote_notes: dict[str, str] = {}
+
         in_appendix: bool = False
+        appendix_layout: Optional[str] = None  # "province_first" or "region_first"
+        active_region_header: Optional[str] = None
+        active_province_header: Optional[str] = None
         reached_max_article: bool = False
 
         # Current buffer
@@ -140,6 +234,17 @@ class LegalParser:
         chunk_page_end: int = pages[0].page_number
 
         chunks: list[LegalChunk] = []
+        issued_ids: set[str] = set()
+
+        def _buffer_chars() -> int:
+            return sum(len(x) + 1 for x in chunk_lines)
+
+        def _appendix_context_header() -> Optional[str]:
+            if appendix_layout == "region_first":
+                parts = [p for p in (active_region_header, active_province_header) if p]
+            else:
+                parts = [p for p in (active_province_header, active_region_header) if p]
+            return " - ".join(parts) if parts else None
 
         def commit_chunk(is_transitioning_to_clause: bool = False):
             nonlocal chunk_lines, chunk_page_start, chunk_page_end
@@ -147,11 +252,13 @@ class LegalParser:
                 return
 
             raw_content = "\n".join(chunk_lines).strip()
-            
+
             # If we are transitioning into a clause, and the article buffer only contains
             # the article title itself (no substantive preamble), skip emitting a title-only chunk.
             if is_transitioning_to_clause and current_clause_number is None and current_article_number:
-                if len(chunk_lines) == 1 and ARTICLE_PATTERN.match(chunk_lines[0]):
+                if len(chunk_lines) == 1 and (
+                    ARTICLE_PATTERN.match(chunk_lines[0]) or ARTICLE_FALLBACK_PATTERN.match(chunk_lines[0])
+                ):
                     chunk_lines = []
                     return
 
@@ -163,7 +270,7 @@ class LegalParser:
             if current_article_number:
                 art_id = f"d{current_article_number.lower()}"
                 if current_clause_number:
-                    clause_id = f"k{current_clause_number}"
+                    clause_id = f"k{current_clause_number.lower()}"
                     if current_point:
                         cid = f"{doc_id}#{art_id}-{clause_id}-{current_point.lower()}"
                     else:
@@ -174,24 +281,26 @@ class LegalParser:
                     else:
                         cid = f"{doc_id}#{art_id}"
             else:
-                # Preamble or header before Article 1
+                # Preamble or appendix header before/after articles
                 if current_chapter:
-                    cid = f"{doc_id}#{re.sub(r'[^a-zA-Z0-9]+', '-', current_chapter.lower()).strip('-')}"
+                    slug = slugify_legal_id(current_chapter)
+                    cid = f"{doc_id}#{slug or 'section'}"
                 else:
                     cid = f"{doc_id}#preamble"
 
-            # Avoid ID collision if multiple preambles or consecutive unlabelled chunks occur
+            # Avoid ID collision if multiple preambles or consecutive appendix sub-chunks occur
             base_cid = cid
             counter = 1
-            existing_ids = {c.chunk_id for c in chunks}
-            while cid in existing_ids:
+            while cid in issued_ids:
                 counter += 1
                 cid = f"{base_cid}-{counter}"
 
             chunk_table_data = None
             if doc_id == 'ND_293_2025' and current_article_number == '3' and current_clause_number == '1':
-                # Dynamically extract table values from raw_content or fallback to verified official Cong Bao text
-                region_pattern = re.compile(r"Vùng\s+(I{1,3}|IV)\s*[\n\r\s]+([\d\.]+)\s*[\n\r\s]+([\d\.]+)", re.IGNORECASE)
+                region_pattern = re.compile(
+                    r"Vùng\s+(I{1,3}|IV)\s*[\n\r\s]+([\d\.]+)\s*[\n\r\s]+([\d\.]+)",
+                    re.IGNORECASE,
+                )
                 matches = region_pattern.findall(raw_content)
                 if matches:
                     chunk_table_data = []
@@ -210,7 +319,7 @@ class LegalParser:
                         {"region": "III", "monthly_minimum_wage": 4140000, "hourly_minimum_wage": 20000},
                         {"region": "IV", "monthly_minimum_wage": 3700000, "hourly_minimum_wage": 17800},
                     ]
-                
+
                 if chunk_table_data:
                     table_md = (
                         "\n\n| Vùng | Mức lương tối thiểu tháng (đồng/tháng) | Mức lương tối thiểu giờ (đồng/giờ) |\n"
@@ -220,8 +329,22 @@ class LegalParser:
                         "| Vùng III | 4.140.000 | 20.000 |\n"
                         "| Vùng IV | 3.700.000 | 17.800 |"
                     )
-                    intro = "1. Quy định mức lương tối thiểu tháng và mức lương tối thiểu giờ đối với người lao động làm việc theo hợp đồng lao động như sau:"
+                    intro = (
+                        "1. Quy định mức lương tối thiểu tháng và mức lương tối thiểu giờ "
+                        "đối với người lao động làm việc theo hợp đồng lao động như sau:"
+                    )
                     raw_content = intro + table_md
+
+            active_fn = current_point_footnote or current_clause_footnote or current_article_footnote
+            amendment_note = footnote_notes.get(active_fn) if active_fn else None
+
+            spanned_low_pages = sorted(
+                p for p in doc_low_conf_pages if chunk_page_start <= p <= chunk_page_end
+            )
+            chunk_low_pages = spanned_low_pages if spanned_low_pages else None
+            chunk_needs_review = True if spanned_low_pages else (
+                True if self.doc_metadata.get("needs_review") is True and doc_low_conf_pages else None
+            )
 
             chunk = LegalChunk(
                 chunk_id=cid,
@@ -229,6 +352,7 @@ class LegalParser:
                 doc_title=doc_title,
                 document_no=document_no,
                 document_type=document_type,
+                source_role=source_role,
                 issuer=issuer,
                 part=current_part,
                 chapter=current_chapter,
@@ -237,6 +361,7 @@ class LegalParser:
                 article_title=current_article_title,
                 clause_number=current_clause_number,
                 point=current_point,
+                vbhn_footnote=active_fn,
                 content=raw_content,
                 table_data=chunk_table_data,
                 source_file=source_file,
@@ -245,25 +370,63 @@ class LegalParser:
                 extraction_method=extraction_method,
                 ocr_engine=ocr_engine,
                 ocr_model=ocr_model,
+                low_confidence_pages=chunk_low_pages,
+                needs_review=chunk_needs_review,
                 text_source_url=text_source_url,
                 extraction_timestamp=extraction_timestamp,
                 signer=signer,
+                issued_date=issued_date,
                 effective_from=effective_from,
                 effective_to=effective_to,
                 status=status,
                 official_source=official_source,
                 scope_tier=scope_tier,
                 domain=domain,
+                corpus_scope=corpus_scope,
+                covered_domain=covered_domain,
+                amendment_source=amendment_note,
                 amends=amends,
                 amended_by=amended_by,
                 replaces=replaces,
                 replaced_by=replaced_by,
             )
+            issued_ids.add(cid)
             chunks.append(chunk)
 
+        def _append_appendix_line(text_line: str, page_num: int):
+            nonlocal chunk_page_start, chunk_page_end, current_section
+            segments = _split_long_locality_line(text_line, max_chars=APPENDIX_HARD_MAX_CHARS - 250)
+            for idx, seg in enumerate(segments):
+                if chunk_lines and (_buffer_chars() + len(seg) > APPENDIX_HARD_MAX_CHARS or idx > 0):
+                    commit_chunk()
+                    chunk_page_start = page_num
+                    chunk_page_end = page_num
+                    ctx_hdr = _appendix_context_header()
+                    if ctx_hdr:
+                        current_section = ctx_hdr
+                        if not seg.startswith(ctx_hdr):
+                            chunk_lines.append(f"{ctx_hdr} (tiếp theo):")
+                if not chunk_lines:
+                    chunk_page_start = page_num
+                chunk_page_end = max(chunk_page_end, page_num)
+                chunk_lines.append(seg)
+
+        # The annex to Circular 11 is titled "DANH MỤC", not "PHỤ LỤC".
+        # Keep each PDF page citable even when a table continues across pages.
+        occupation_list = False
         # Iterate over all lines across all pages
         for page in pages:
             page_num = page.page_number
+            if doc_id == "TT_11_2020" and (
+                occupation_list or page.text.lstrip().startswith("DANH MỤC NGHỀ, CÔNG VIỆC NẶNG NHỌC")
+            ):
+                commit_chunk()
+                occupation_list = True
+                current_article_number = current_article_title = current_clause_number = current_point = None
+                current_chapter = f"Danh mục nghề, công việc – trang PDF {page_num}"
+                chunk_lines = [page.text.strip()]
+                chunk_page_start = chunk_page_end = page_num
+                continue
             lines = page.text.split("\n")
 
             line_idx = 0
@@ -275,26 +438,39 @@ class LegalParser:
 
                 if not line:
                     continue
+                if (doc_id == "TT_11_2020" and current_article_number == "3"
+                        and current_clause_number == "4" and line.startswith("Nơi nhận:")):
+                    break
 
-                # The official 2026 consolidated Labor Code prints footnote 44
-                # immediately after the first clause marker in Article 139
-                # ("1.44 Lao động nữ..."). It is a superscript note, not part
-                # of the clause number; normalize only this known source case.
-                if doc_id == "VBHN_18_2026" and current_article_number == "139":
-                    line = re.sub(r"^1\.44(?=\s)", "1.", line)
+                # Strip VBHN page-bottom editorial footnote definitions so they don't pollute clauses
+                ed_fn_match = VBHN_EDITORIAL_FOOTNOTE_PATTERN.match(line)
+                if ed_fn_match:
+                    fn_num = ed_fn_match.group(1).strip()
+                    fn_text = ed_fn_match.group(2).strip()
+                    footnote_notes[fn_num] = fn_text
+                    for prev_chunk in reversed(chunks):
+                        if prev_chunk.vbhn_footnote == fn_num and not prev_chunk.amendment_source:
+                            prev_chunk.amendment_source = fn_text
+                            break
+                    continue
 
                 # 1. PART check
                 part_match = PART_PATTERN.match(line)
-                if part_match:
+                if part_match and not in_appendix:
                     commit_chunk()
                     part_id = part_match.group(1).strip()
                     part_title = part_match.group(2).strip()
                     if not part_title and line_idx < num_lines and lines[line_idx].strip():
-                        # Next line may be part title if uppercase
                         next_line = lines[line_idx].strip()
                         if not any(
                             pat.match(next_line)
-                            for pat in [PART_PATTERN, CHAPTER_PATTERN, SECTION_PATTERN, ARTICLE_PATTERN, ARTICLE_FALLBACK_PATTERN]
+                            for pat in [
+                                PART_PATTERN,
+                                CHAPTER_PATTERN,
+                                SECTION_PATTERN,
+                                ARTICLE_PATTERN,
+                                ARTICLE_FALLBACK_PATTERN,
+                            ]
                         ):
                             part_title = next_line
                             line_idx += 1
@@ -305,20 +481,30 @@ class LegalParser:
                     current_article_title = None
                     current_clause_number = None
                     current_point = None
+                    current_article_footnote = None
+                    current_clause_footnote = None
+                    current_point_footnote = None
                     chunk_page_start = page_num
                     chunk_page_end = page_num
                     continue
 
                 # 2. CHAPTER check
                 chapter_match = CHAPTER_PATTERN.match(line)
-                if chapter_match:
+                if chapter_match and not in_appendix:
                     chap_id = f"{chapter_match.group(1)} {chapter_match.group(2)}".strip()
                     chap_title = chapter_match.group(3).strip()
-                    # Check if this is a citation inside running text
                     is_chap_citation = bool(
                         line.endswith((";", ","))
-                        or re.search(r"\b(?:và|hoặc|của|thuộc|theo|tại|trong|là|được|có|với)\b", chap_title, re.IGNORECASE)
-                        or re.search(r"\b(?:Nghị\s+định|Thông\s+tư|Luật|Bộ\s+luật)\s+này\b", chap_title, re.IGNORECASE)
+                        or re.search(
+                            r"\b(?:và|hoặc|của|thuộc|theo|tại|trong|là|được|có|với)\b",
+                            chap_title,
+                            re.IGNORECASE,
+                        )
+                        or re.search(
+                            r"\b(?:Nghị\s+định|Thông\s+tư|Luật|Bộ\s+luật)\s+này\b",
+                            chap_title,
+                            re.IGNORECASE,
+                        )
                     )
                     if not is_chap_citation:
                         commit_chunk()
@@ -326,7 +512,13 @@ class LegalParser:
                             next_line = lines[line_idx].strip()
                             if not any(
                                 pat.match(next_line)
-                                for pat in [PART_PATTERN, CHAPTER_PATTERN, SECTION_PATTERN, ARTICLE_PATTERN, ARTICLE_FALLBACK_PATTERN]
+                                for pat in [
+                                    PART_PATTERN,
+                                    CHAPTER_PATTERN,
+                                    SECTION_PATTERN,
+                                    ARTICLE_PATTERN,
+                                    ARTICLE_FALLBACK_PATTERN,
+                                ]
                             ):
                                 chap_title = next_line
                                 line_idx += 1
@@ -336,19 +528,30 @@ class LegalParser:
                         current_article_title = None
                         current_clause_number = None
                         current_point = None
+                        current_article_footnote = None
+                        current_clause_footnote = None
+                        current_point_footnote = None
                         chunk_page_start = page_num
                         chunk_page_end = page_num
                         continue
 
                 # 3. SECTION check
                 section_match = SECTION_PATTERN.match(line)
-                if section_match:
+                if section_match and not in_appendix:
                     sec_id = f"{section_match.group(1)} {section_match.group(2)}".strip()
                     sec_title = section_match.group(3).strip()
                     is_sec_citation = bool(
                         line.endswith((";", ","))
-                        or re.search(r"\b(?:và|hoặc|của|thuộc|theo|tại|trong|là|được|có|với)\b", sec_title, re.IGNORECASE)
-                        or re.search(r"\b(?:Nghị\s+định|Thông\s+tư|Luật|Bộ\s+luật)\s+này\b", sec_title, re.IGNORECASE)
+                        or re.search(
+                            r"\b(?:và|hoặc|của|thuộc|theo|tại|trong|là|được|có|với)\b",
+                            sec_title,
+                            re.IGNORECASE,
+                        )
+                        or re.search(
+                            r"\b(?:Nghị\s+định|Thông\s+tư|Luật|Bộ\s+luật)\s+này\b",
+                            sec_title,
+                            re.IGNORECASE,
+                        )
                     )
                     if not is_sec_citation:
                         commit_chunk()
@@ -356,7 +559,14 @@ class LegalParser:
                             next_line = lines[line_idx].strip()
                             if not any(
                                 pat.match(next_line)
-                                for pat in [PART_PATTERN, CHAPTER_PATTERN, SECTION_PATTERN, ARTICLE_PATTERN, ARTICLE_FALLBACK_PATTERN, APPENDIX_PATTERN]
+                                for pat in [
+                                    PART_PATTERN,
+                                    CHAPTER_PATTERN,
+                                    SECTION_PATTERN,
+                                    ARTICLE_PATTERN,
+                                    ARTICLE_FALLBACK_PATTERN,
+                                    APPENDIX_PATTERN,
+                                ]
                             ):
                                 sec_title = next_line
                                 line_idx += 1
@@ -365,6 +575,9 @@ class LegalParser:
                         current_article_title = None
                         current_clause_number = None
                         current_point = None
+                        current_article_footnote = None
+                        current_clause_footnote = None
+                        current_point_footnote = None
                         chunk_page_start = page_num
                         chunk_page_end = page_num
                         continue
@@ -372,48 +585,141 @@ class LegalParser:
                 # 4. APPENDIX check
                 app_match = APPENDIX_PATTERN.match(line)
                 if app_match:
-                    commit_chunk()
                     app_id = app_match.group(1).strip()
                     app_title = app_match.group(2).strip()
-                    current_part = None
-                    current_chapter = f"{app_id}: {app_title}".strip(": ")
-                    current_section = None
-                    current_article_number = None
-                    current_article_title = None
-                    current_clause_number = None
-                    current_point = None
-                    in_appendix = True
-                    chunk_page_start = page_num
-                    chunk_page_end = page_num
-                    chunk_lines.append(line)
-                    continue
+                    is_app_citation = bool(
+                        not in_appendix
+                        and (
+                            line.endswith((";", ","))
+                            or re.match(
+                                r"^(?:này|của|tại|theo|ban\s+hành\s+kèm\s+theo|kèm\s+theo)\b",
+                                app_title,
+                                re.IGNORECASE,
+                            )
+                        )
+                    )
+                    if not is_app_citation:
+                        commit_chunk()
+                        header_lines = [line]
+                        if not app_title and line_idx < num_lines and lines[line_idx].strip():
+                            next_line = lines[line_idx].strip()
+                            if (
+                                not APPENDIX_PATTERN.match(next_line)
+                                and not re.match(r"^\s*(?:Mẫu\s+số|MAU\s+SO|\d+\.|[-+•])", next_line, re.IGNORECASE)
+                                and not next_line.startswith("(")
+                            ):
+                                app_title = next_line
+                                header_lines.append(next_line)
+                                line_idx += 1
+                        current_part = None
+                        current_chapter = f"{app_id}: {app_title}".strip(": ")
+                        current_section = None
+                        current_article_number = None
+                        current_article_title = None
+                        current_clause_number = None
+                        current_point = None
+                        current_article_footnote = None
+                        current_clause_footnote = None
+                        current_point_footnote = None
+                        in_appendix = True
+                        appendix_layout = None
+                        active_region_header = None
+                        active_province_header = None
+                        chunk_page_start = page_num
+                        chunk_page_end = page_num
+                        chunk_lines.extend(header_lines)
+                        continue
 
-                # 4b. SUB-APPENDIX division (forms, region lists)
+                # 4b. SUB-APPENDIX hierarchical division (forms, Vùng I-IV sections, Province/City lists)
                 if in_appendix:
-                    form_match = re.match(r"^\s*(?:Mẫu\s+số|MAU\s+SO)\s+([\w/]+)", line, re.IGNORECASE)
-                    region_sec_match = re.match(r"^\s*(\d+)\.\s+(Vùng\s+[IVXLCDM\d]+|Địa\s+bàn)", line, re.IGNORECASE)
+                    form_match = re.match(r"^\s*(?:Mẫu\s+số|MAU\s+SO)\s+([\w/\-]+)", line, re.IGNORECASE)
+                    region_sec_match = re.match(
+                        r"^\s*(?:[IVXLCDM]+|\d+)\.\s*(Vùng\s+(I{1,3}|IV|\d+)|Địa\s+bàn(?:\s+Vùng\s+(I{1,3}|IV|\d+))?)\b",
+                        line,
+                        re.IGNORECASE,
+                    )
+                    province_match = re.match(
+                        r"^\s*(?:(\d+)\.\s+|([-+•])\s+)?((?:Thành\s+phố|Tỉnh)\s+"
+                        r"[A-ZĐÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴ]"
+                        r"[^\n:;,–—\-]{1,45})(?:\s*[-–—:,]\s*(.*))?$",
+                        line,
+                    )
+                    reg_bullet_match = re.match(
+                        r"^\s*[-+•]?\s*(Vùng\s+(I{1,3}|IV))\b",
+                        line,
+                        re.IGNORECASE,
+                    )
+
                     if form_match:
-                        commit_chunk()
-                        sub_label = form_match.group(0).strip()
-                        current_section = sub_label
-                        chunk_page_start = page_num
-                        chunk_page_end = page_num
-                        chunk_lines.append(line)
+                        if len(chunk_lines) > 2 or _buffer_chars() > 300:
+                            commit_chunk()
+                        active_region_header = None
+                        active_province_header = None
+                        current_section = form_match.group(0).strip()
+                        _append_appendix_line(line, page_num)
                         continue
-                    elif region_sec_match:
-                        commit_chunk()
-                        sub_label = region_sec_match.group(0).strip()
-                        current_section = sub_label
-                        chunk_page_start = page_num
-                        chunk_page_end = page_num
-                        chunk_lines.append(line)
+
+                    if region_sec_match:
+                        if len(chunk_lines) > 2 or _buffer_chars() > 300:
+                            commit_chunk()
+                        appendix_layout = "region_first"
+                        reg_num = region_sec_match.group(2) or region_sec_match.group(3)
+                        active_region_header = (
+                            f"Vùng {reg_num.upper()}" if reg_num else region_sec_match.group(1).strip()
+                        )
+                        active_province_header = None
+                        current_section = active_region_header
+                        _append_appendix_line(line, page_num)
                         continue
-                    if page_num > chunk_page_end and sum(len(line) for line in chunk_lines) > 4000:
-                        commit_chunk()
-                        chunk_page_start = page_num
-                        chunk_page_end = page_num
-                        chunk_lines.append(line)
+
+                    if province_match:
+                        if appendix_layout is None:
+                            appendix_layout = "province_first"
+
+                        if chunk_lines and (
+                            _buffer_chars() >= APPENDIX_SOFT_MAX_CHARS
+                            or _buffer_chars() + len(line) > APPENDIX_HARD_MAX_CHARS
+                        ):
+                            commit_chunk()
+                            chunk_page_start = page_num
+                            chunk_page_end = page_num
+                            if appendix_layout == "region_first" and active_region_header:
+                                chunk_lines.append(active_region_header)
+
+                        prov_num = province_match.group(1)
+                        prov_name = province_match.group(3).strip()
+                        active_province_header = f"{prov_num}. {prov_name}" if prov_num else prov_name
+
+                        rest_of_line = province_match.group(4) or ""
+                        inline_reg = re.search(r"\bVùng\s+(I{1,3}|IV)\b", rest_of_line, re.IGNORECASE)
+                        if inline_reg:
+                            active_region_header = f"Vùng {inline_reg.group(1).upper()}"
+                        elif appendix_layout == "province_first":
+                            active_region_header = None
+
+                        current_section = _appendix_context_header() or active_province_header
+                        _append_appendix_line(line, page_num)
                         continue
+
+                    if reg_bullet_match:
+                        next_region = f"Vùng {reg_bullet_match.group(2).upper()}"
+                        if chunk_lines and (
+                            _buffer_chars() >= APPENDIX_SOFT_MAX_CHARS
+                            or _buffer_chars() + len(line) > APPENDIX_HARD_MAX_CHARS
+                        ):
+                            commit_chunk()
+                            chunk_page_start = page_num
+                            chunk_page_end = page_num
+                            if active_province_header:
+                                chunk_lines.append(active_province_header)
+
+                        active_region_header = next_region
+                        current_section = _appendix_context_header() or active_region_header
+                        _append_appendix_line(line, page_num)
+                        continue
+
+                    _append_appendix_line(line, page_num)
+                    continue
 
                 # 5. ARTICLE check (only outside of appendix and before max articles reached)
                 article_match = ARTICLE_PATTERN.match(line) or ARTICLE_FALLBACK_PATTERN.match(line)
@@ -421,26 +727,30 @@ class LegalParser:
                     cand_art_num = article_match.group(1).strip()
                     cand_art_title = article_match.group(2).strip()
 
-                    # Extract numeric digits
                     num_match = re.match(r"^(\d+)", cand_art_num)
                     cand_art_int = int(num_match.group(1)) if num_match else 0
 
-                    # Check document boundary
                     max_allowed = DOC_MAX_ARTICLES.get(doc_id)
-                    is_exceeding_max = (max_allowed is not None and cand_art_int > max_allowed)
+                    is_exceeding_max = max_allowed is not None and cand_art_int > max_allowed
 
-                    # Check citation / continuation words: real headings NEVER end with ; and their titles never start with citation prepositions
                     is_citation = bool(
                         line.endswith(";")
-                        or re.match(r"^(?:của|cua|thuộc|thuoc|theo|tại|tai|và|va|hoặc|hoac|với|voi|sau|truoc)\b", cand_art_title, re.IGNORECASE)
+                        or re.match(
+                            r"^(?:của|cua|thuộc|thuoc|theo|tại|tai|và|va|hoặc|hoac|với|voi|sau|truoc)\b",
+                            cand_art_title,
+                            re.IGNORECASE,
+                        )
                     )
 
-                    # Reject false 1e, 0, citations, or numbers exceeding max
-                    if cand_art_num == "1e" or cand_art_int == 0 or is_exceeding_max or is_citation:
-                        # Not an article header, treat as normal body text
+                    if cand_art_num.lower() == "1e" or cand_art_int == 0 or is_exceeding_max or is_citation:
                         pass
                     else:
                         commit_chunk()
+                        art_fn_match = ARTICLE_FOOTNOTE_PATTERN.match(line)
+                        current_article_footnote = art_fn_match.group(2) if art_fn_match else None
+                        current_clause_footnote = None
+                        current_point_footnote = None
+
                         current_article_number = cand_art_num
                         current_article_title = cand_art_title if cand_art_title else None
                         current_clause_number = None
@@ -451,32 +761,60 @@ class LegalParser:
 
                         chunk_page_start = page_num
                         chunk_page_end = page_num
-                        chunk_lines.append(line)
+                        clean_art_line = (
+                            f"Điều {cand_art_num}. {cand_art_title}".strip()
+                            if current_article_footnote
+                            else line
+                        )
+                        chunk_lines.append(clean_art_line)
                         continue
 
-                # 5. CLAUSE check (only valid when inside an article)
+                # 6. CLAUSE check (only valid when inside an article)
                 if current_article_number is not None:
                     clause_match = CLAUSE_PATTERN.match(line)
                     if clause_match:
                         commit_chunk(is_transitioning_to_clause=True)
-                        current_clause_number = clause_match.group(1).strip()
+                        raw_clause_num = clause_match.group(1).strip()
+                        current_clause_number = raw_clause_num.lower()
                         current_point = None
+                        current_point_footnote = None
+
+                        clause_fn_match = CLAUSE_FOOTNOTE_PATTERN.match(line)
+                        if clause_fn_match:
+                            current_clause_footnote = clause_fn_match.group(2)
+                            clean_clause_line = f"{current_clause_number}. {clause_match.group(2).strip()}"
+                        else:
+                            current_clause_footnote = None
+                            clean_clause_line = (
+                                f"{current_clause_number}. {clause_match.group(2).strip()}"
+                                if raw_clause_num != current_clause_number
+                                else line
+                            )
+
                         chunk_page_start = page_num
                         chunk_page_end = page_num
-                        chunk_lines.append(line)
+                        chunk_lines.append(clean_clause_line)
                         continue
 
-                    # 6. POINT check (only valid when inside an article)
+                    # 7. POINT check (only valid when inside an article)
                     point_match = POINT_PATTERN.match(line)
                     if point_match:
                         commit_chunk()
                         current_point = point_match.group(1).strip().lower()
+                        point_fn_match = POINT_FOOTNOTE_PATTERN.match(line)
+                        if point_fn_match:
+                            current_point_footnote = point_fn_match.group(2)
+                            clean_point_line = f"{current_point}) {point_match.group(2).strip()}"
+                        else:
+                            current_point_footnote = None
+                            clean_point_line = line
+
                         chunk_page_start = page_num
                         chunk_page_end = page_num
-                        chunk_lines.append(line)
+                        chunk_lines.append(clean_point_line)
                         continue
 
-                # 7. Normal line continuation
+                # 8. Normal line continuation
                 if not chunk_lines:
                     chunk_page_start = page_num
                 chunk_page_end = max(chunk_page_end, page_num)

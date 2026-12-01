@@ -7,6 +7,7 @@ import base64
 import pymupdf
 import pytest
 
+from app.uploads import UploadError
 from ui.utils import document_reader
 from ui.utils.document_reader import extract_attachment_text
 
@@ -62,6 +63,5 @@ def test_ocr_page_cap(monkeypatch):
 
 
 def test_legacy_doc_is_rejected_cleanly():
-    extracted, _, _ = extract_attachment_text(_payload("old.doc", b"\xd0\xcf\x11\xe0binary"))
-    assert ".docx" in extracted
-    assert "\x00" not in extracted
+    with pytest.raises(UploadError, match=r"\.docx"):
+        extract_attachment_text(_payload("old.doc", b"\xd0\xcf\x11\xe0binary"))

@@ -30,6 +30,8 @@ TTL_SECONDS = 6 * 3600
 
 _lock = threading.Lock()
 _store: "OrderedDict[str, tuple[float, Dict[str, Any]]]" = OrderedDict()
+_generation = 0
+_hits = _misses = _expired = _evictions = 0
 
 
 def enabled() -> bool:
@@ -42,19 +44,21 @@ def normalize_question(question: str) -> str:
     return text.rstrip(" ?.!…")
 
 
-def make_key(question: str, namespace: str = "") -> str:
+def make_key(question: str, namespace: str = "", context: str = "") -> str:
     """Build a cache key, optionally scoped to a local account."""
     normalized = normalize_question(question)
     if namespace:
         normalized = f"{namespace}\0{normalized}"
     key = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-    return hashlib.sha256(namespace.encode("utf-8")).hexdigest() + ":" + key if namespace else key
+    scoped = hashlib.sha256(namespace.encode("utf-8")).hexdigest() + ":" + key if namespace else key
+    return scoped + ":" + hashlib.sha256(context.encode("utf-8")).hexdigest() if context else scoped
 
 
 def is_cacheable(payload: Dict[str, Any]) -> bool:
     ans = str(payload.get("answer") or "")
     return bool(
         ans
+        and not payload.get("abstain")
         and not payload.get("is_smalltalk")
         and not payload.get("needs_clarification")
         and not payload.get("unresolved_issue_ids")
@@ -66,49 +70,88 @@ def is_cacheable(payload: Dict[str, Any]) -> bool:
 
 
 def get(key: str) -> Optional[Dict[str, Any]]:
+    global _hits, _misses, _expired
     now = time.monotonic()
     with _lock:
         item = _store.get(key)
         if item is None:
+            _misses += 1
             return None
         stored_at, payload = item
-        if now - stored_at > TTL_SECONDS:
+        if now - stored_at >= TTL_SECONDS:
             del _store[key]
+            _expired += 1
+            _misses += 1
             return None
         _store.move_to_end(key)
-        return copy.deepcopy(payload)
+        _hits += 1
+    # Stored payloads are immutable snapshots; copy outside the global lock.
+    return copy.deepcopy(payload)
 
 
-def put(key: str, payload: Dict[str, Any]) -> None:
+def put(key: str, payload: Dict[str, Any], *, generation: int | None = None) -> None:
+    global _evictions
+    snapshot = copy.deepcopy(payload)
     with _lock:
-        _store[key] = (time.monotonic(), copy.deepcopy(payload))
+        if generation is not None and generation != _generation:
+            return  # An erase/regenerate/admin reset happened during inference.
+        _store[key] = (time.monotonic(), snapshot)
         _store.move_to_end(key)
         while len(_store) > MAX_ENTRIES:
             _store.popitem(last=False)
+            _evictions += 1
+
+
+def generation() -> int:
+    with _lock:
+        return _generation
 
 
 def evict_question(question: str, namespace: str = "") -> None:
     """Drops a cached answer (e.g. after a thumbs-down rating)."""
+    global _generation
+    key_prefix = make_key(question, namespace=namespace)
     with _lock:
-        _store.pop(make_key(question, namespace=namespace), None)
+        _generation += 1
+        for key in list(_store):
+            if key == key_prefix or key.startswith(key_prefix + ":"):
+                del _store[key]
 
 
 def clear() -> None:
+    global _generation
     with _lock:
+        _generation += 1
         _store.clear()
 
 
 def clear_namespace(namespace: str) -> None:
     """Erase only this account's cached answers when they erase private chats."""
+    global _generation
     if not namespace:
         return
     prefix = hashlib.sha256(namespace.encode("utf-8")).hexdigest() + ":"
     with _lock:
+        _generation += 1
         for key in list(_store):
             if key.startswith(prefix):
                 del _store[key]
 
 
 def size() -> int:
+    return stats()["entries"]
+
+
+def stats() -> Dict[str, Any]:
+    """Aggregate counters only: no account IDs, questions, answers or keys."""
+    global _expired
+    now = time.monotonic()
     with _lock:
-        return len(_store)
+        for key, (stored, _) in list(_store.items()):
+            if now - stored >= TTL_SECONDS:
+                del _store[key]
+                _expired += 1
+        total = _hits + _misses
+        return {"entries": len(_store), "capacity": MAX_ENTRIES, "hits": _hits, "misses": _misses,
+                "hit_rate": round(_hits / total * 100, 1) if total else 0.0,
+                "expired": _expired, "evictions": _evictions, "enabled": enabled(), "ttl_seconds": TTL_SECONDS}

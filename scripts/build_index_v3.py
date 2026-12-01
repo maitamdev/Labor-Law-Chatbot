@@ -28,6 +28,7 @@ if str(workspace_root) not in sys.path:
 if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
+from config.settings import BM25_INDEX_DIR, CHROMA_INDEX_DIR, PRODUCTION_CORPUS_PATH
 from rag.bm25_retriever import BM25Retriever
 from rag.vectorstore import LegalVectorStore
 
@@ -38,9 +39,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("build_index_v3")
 
-V3_CORPUS_PATH = workspace_root / "data" / "processed" / "legal_documents_v3.jsonl"
-V3_BM25_DIR = workspace_root / "storage" / "bm25_v3"
-V3_CHROMA_DIR = workspace_root / "storage" / "chroma_v3"
+V3_CORPUS_PATH = PRODUCTION_CORPUS_PATH
+V3_BM25_DIR = BM25_INDEX_DIR
+V3_CHROMA_DIR = CHROMA_INDEX_DIR
 
 
 def build_bm25_v3(force: bool = False):

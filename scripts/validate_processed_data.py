@@ -65,7 +65,10 @@ def validate(jsonl_path: Path = JSONL_PATH) -> bool:
                 data = json.loads(line)
             except json.JSONDecodeError as e:
                 print(f"[ERROR] Dòng {line_num} lỗi cú pháp JSON: {e}")
-                sys.exit(1)
+                return False
+            if not isinstance(data, dict) or not isinstance(data.get("content"), str):
+                print(f"[ERROR] Dòng {line_num} thiếu bản ghi hoặc nội dung văn bản hợp lệ.")
+                return False
 
             chunk_id = data.get("chunk_id", "")
             content = data.get("content", "")
@@ -121,7 +124,9 @@ def validate(jsonl_path: Path = JSONL_PATH) -> bool:
             # Check page numbers
             # Text-native sources may not have PDF page coordinates.  Validate
             # the range only when either coordinate is present.
-            if (p_start or p_end) and (p_start <= 0 or p_end <= 0 or p_start > p_end):
+            if type(p_start) is int and type(p_end) is int and 1 <= p_start <= p_end:
+                pages_processed.update((doc_id, page) for page in range(p_start, p_end + 1))
+            elif p_start not in (None, 0) or p_end not in (None, 0):
                 suspicious_chunks.append({
                     "chunk_id": chunk_id,
                     "reason": f"Khoảng trang không hợp lệ: {p_start} -> {p_end}"
@@ -143,8 +148,6 @@ def validate(jsonl_path: Path = JSONL_PATH) -> bool:
 
             # Track structural stats
             docs_processed.add(doc_id)
-            for p in range(p_start, p_end + 1):
-                pages_processed.add((doc_id, p))
 
             art_num = data.get("article_number")
             if art_num:
@@ -164,7 +167,7 @@ def validate(jsonl_path: Path = JSONL_PATH) -> bool:
     if core_processed_count < total_core_count:
         rag_readiness = f"NOT READY FOR RAG ({core_processed_count}/{total_core_count} core documents processed, {total_core_count - core_processed_count} pending text recovery)"
         result = "REVIEW (Incomplete Core Corpus)"
-    elif empty_chunks > 0 or duplicate_ids or missing_metadata_chunks > 0:
+    elif not total_chunks or empty_chunks or duplicate_ids or missing_metadata_chunks:
         rag_readiness = "NOT READY FOR RAG (Validation Failed)"
         result = "FAIL"
     elif suspicious_chunks or duplicate_contents:

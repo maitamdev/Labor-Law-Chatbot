@@ -57,8 +57,8 @@ class FixtureAccounts:
         for row in self.tables["feedback"]:
             row.update(owner_id=USER_ID, privacy_version=0)
         self.tables["conversations"] = [
-            dict(id="user-private",owner_id=USER_ID,payload={"id":"user-private","messages":[{"role":"user","content":"MY OWN PRIVATE HISTORY"}]}),
-            dict(id="admin-private",owner_id=ADMIN_ID,payload={"id":"admin-private","messages":[{"role":"user","content":"OTHER ACCOUNT PRIVATE HISTORY"}]}),
+            dict(id="user-private",owner_id=USER_ID,version=1,payload={"id":"user-private","messages":[{"role":"user","content":"MY OWN PRIVATE HISTORY"}]}),
+            dict(id="admin-private",owner_id=ADMIN_ID,version=1,payload={"id":"admin-private","messages":[{"role":"user","content":"OTHER ACCOUNT PRIVATE HISTORY"}]}),
         ]
 
     def identity(self):
@@ -73,6 +73,9 @@ class FixtureAccounts:
     def admin_permissions(self):
         self.require_admin()
         return {"manage_admins":self.actor_id == ADMIN_ID, "configured":True}
+
+    def pending_feedback_count(self):
+        return sum(row["status"] != "resolved" for row in self.tables["feedback"])
 
     def require_security_admin(self):
         if not self.admin_permissions()["manage_admins"]:
@@ -121,7 +124,9 @@ class FixtureAccounts:
                 raise AccountError("Lịch sử trò chuyện đã được xóa ở phiên khác. Vui lòng tải lại trang.")
             existing = {r["id"]: r for r in self.tables["conversations"] if r["owner_id"] == self.actor_id}
             for item in body.get("changed") or []:
-                existing[item["id"]] = dict(id=item["id"], owner_id=self.actor_id, payload=copy.deepcopy(item))
+                version = existing.get(item["id"], {}).get("version", 0) + 1
+                existing[item["id"]] = dict(id=item["id"], owner_id=self.actor_id, version=version,
+                                            payload=copy.deepcopy({k: v for k, v in item.items() if not k.startswith("_")}))
             for del_id in body.get("deleted") or []:
                 existing.pop(del_id, None)
             others = [r for r in self.tables["conversations"] if r["owner_id"] != self.actor_id]

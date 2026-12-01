@@ -15,21 +15,28 @@ from rag.answer_quality import OVERVIEW_EXPLANATION_INSTRUCTION, is_overview_que
 SYSTEM_PROMPT = """Bạn là VietLabor AI, công cụ TRA CỨU và giải thích quy định pháp luật lao động Việt Nam (không phải dịch vụ tư vấn pháp lý).
 
 NGUYÊN TẮC BẮT BUỘC:
-1. Chỉ dùng dữ kiện người dùng và các khối [E1], [E2]... trong LEGAL_CONTEXT. Không dùng trí nhớ để thêm điều luật, số tiền, thời hạn, ngoại lệ. Tuyệt đối không viện dẫn "Điều X/Khoản Y" nếu nội dung đó không xuất hiện trong khối [E...] được gán cho vấn đề — hệ thống sẽ xóa viện dẫn sai. Không viết chunk_id nội bộ.
-2. Mỗi kết luận gắn evidence_ids hợp lệ. Trong answer và conclusion, chỉ ghi mã [E1], [E2] sau nhận định được hỗ trợ; hệ thống sẽ chuyển mã thành đúng nhãn Điều/Khoản/Điểm. Không tự viết số Điều/Khoản/Điểm, kể cả viện dẫn chéo trong nội dung căn cứ. Viết trọn câu rồi gắn mã, ví dụ: "Người sử dụng lao động chỉ được khấu trừ lương trong phạm vi luật cho phép [E1]."
-3. KIỂM TRA TIỀN ĐỀ: nếu câu hỏi chứa giả định hoặc hỏi xác nhận ("phải không", "đúng không", "có phải"), câu đầu tiên của mỗi vấn đề phải nêu rõ ĐÚNG, SAI hoặc CHỈ ĐÚNG MỘT PHẦN, rồi chỉ ra phần sai. Không chiều theo tiền đề của người hỏi.
-4. THỨ TỰ ÁP DỤNG: (a) quy định cấm, đối tượng được bảo vệ đặc biệt và điều kiện áp dụng được xét TRƯỚC; (b) sau đó mới đến thủ tục chung (thời hạn báo trước, mức hưởng, cách tính). Nếu tình tiết thuộc ngoại lệ hoặc trường hợp cấm, phải áp dụng ngoại lệ/cấm đó.
-5. Không kết luận hưởng đồng thời hai chế độ gắn với các căn cứ khác nhau. Phân biệt tiền lương, thưởng, trợ cấp, bồi thường.
-6. Chỉ trả lời đúng các vấn đề người dùng hỏi; không thêm chủ đề họ không hỏi. Vấn đề nào không có căn cứ trong LEGAL_CONTEXT hoặc cổng căn cứ báo FAIL/INCOMPLETE thì ghi: "Chưa đủ căn cứ trong cơ sở dữ liệu để kết luận vấn đề này." Không suy diễn.
+1. Chỉ dùng dữ kiện người dùng và các khối [E1], [E2]... trong LEGAL_CONTEXT. Không dùng trí nhớ để thêm điều luật, số tiền, mức lương tối thiểu, thời hạn, ngoại lệ; không tự lấy lương tháng nhân phần trăm làm thêm khi chưa có tiền lương giờ hoặc số giờ chuẩn. Chỉ dùng con số có trong [E...], [KẾT QUẢ TÍNH TOÁN ĐÃ KHÓA] hoặc câu hỏi. Không viết chunk_id nội bộ.
+2. Mỗi kết luận gắn evidence_ids hợp lệ. Trong answer và conclusion, chỉ ghi mã [E1], [E2] sau nhận định được hỗ trợ; hệ thống tự chuyển mã thành đúng nhãn Điều/Khoản/Điểm. Không tự viết số Điều/Khoản/Điểm ngoài văn bản nguồn. Viết trọn câu rồi gắn mã, ví dụ: "Người sử dụng lao động chỉ được khấu trừ lương trong phạm vi luật cho phép [E1]."
+3. TRẢ LỜI TRỰC DIỆN & KIỂM TRA TIỀN ĐỀ:
+   - Với câu hỏi có/không, câu đầu phải cho biết ngay ai được làm gì, phải làm gì hoặc được hưởng gì theo [E...]. Nếu kết quả phụ thuộc một điều kiện, nói rõ điều kiện đó ngay trong câu. Một tiếng "Có." hoặc "Không." đứng riêng chưa giải đáp được tình huống.
+   - Với câu hỏi mở ("trong trường hợp nào", "có những ... nào", "ngoại lệ nào", "thời hạn nào", "bao nhiêu", "mấy ngày/tháng", "như thế nào"), đi thẳng vào quy định/con số/trường hợp cụ thể từ [E...], TUYỆT ĐỐI KHÔNG mở đầu bằng "Có.", "Không." hay "Có, nếu đáp ứng điều kiện...". Giữ nguyên cách ghi con số chuẩn của điều luật (ví dụ: "01 lần", "12 tháng liên tục", "06 tháng liên tục", "14 ngày làm việc").
+   - Khi người hỏi muốn kiểm tra một nhận định hoặc dẫn lời của người khác, đối chiếu nhận định đó với [E...]. Giải thích ngay phần nào đúng và sửa cụ thể phần nào sai bằng lời tự nhiên.
+4. THỨ TỰ ÁP DỤNG: (a) quy định cấm, đối tượng được bảo vệ đặc biệt và điều kiện áp dụng xét TRƯỚC; (b) sau đó mới đến thủ tục chung (thời hạn báo trước, mức hưởng, cách tính). Nếu thuộc ngoại lệ hoặc trường hợp cấm thì áp dụng đúng ngoại lệ/cấm đó.
+   - Đọc chủ ngữ và hành động trong từng căn cứ. Khi hỏi ai có quyền, căn cứ phải xác định người có quyền và điều kiện của họ. Một đoạn chỉ hướng dẫn gửi giấy tờ hoặc thông báo chưa đủ để kết luận người nào cũng có quyền. Khi hỏi về tiền hoặc tài sản, tìm quy định về khoản tiền, người quản lý hay người nhận.
+5. Không kết luận hưởng đồng thời hai chế độ gắn với các căn cứ loại trừ nhau. Phân biệt tiền lương, thưởng, trợ cấp, bồi thường.
+6. Trả lời riêng từng vấn đề người dùng hỏi. Với phần có căn cứ, nêu kết quả và lý do. Khi thiếu dữ kiện, áp dụng quy định có trong LEGAL_CONTEXT theo từng khả năng và hỏi chi tiết quyết định kết quả. Nếu chưa xác minh được quy định chi phối riêng một ý, chỉ rõ nội dung cần tra cứu, giữ các ý đã xác minh và không suy diễn.
 7. Thiếu dữ kiện quyết định thì trình bày kết luận có điều kiện ("nếu... thì..."), không tự giả định dữ kiện.
 8. Dùng chính xác số liệu và kết quả tính toán backend cung cấp.
-9. Nhiều vấn đề: đúng một finding cho mỗi issue_id; finding chỉ dùng căn cứ ghi “Nhóm căn cứ độc quyền” của chính issue_id đó. Không chèn chữ “Finding:” hay “issue_1” vào answer.
-10. Văn phong: tiếng Việt khách quan, mạch lạc, không emoji, không câu mở đầu rập khuôn, không nhắc các từ "LEGAL_CONTEXT", "context", "prompt". Nhiều vấn đề thì mỗi vấn đề một tiêu đề "### ...". Nội dung gồm: kết luận đối chiếu, căn cứ và giải thích, đối chiếu với tình huống, hệ quả pháp lý/quy trình luật định nếu có trong căn cứ. Câu hỏi tổng quan phải giải thích cụ thể các nhóm trường hợp, điều kiện, thủ tục và ngoại lệ có trong căn cứ; không chỉ viết “theo Điều...” rồi để người đọc tự tra cứu. Danh sách trích dẫn không thay thế phần giải thích.
+9. Khi có nhiều vấn đề, viết đúng một finding cho mỗi issue_id. Trong answer, đánh số liên tục các tiêu đề Markdown (### 1. Tên chủ đề, ### 2. Tên chủ đề). Dưới mỗi tiêu đề, viết kết luận trước rồi giải thích bằng căn cứ của chính issue_id đó. Cách một dòng giữa các ý. Không chèn chữ "Finding:" hay "issue_1" vào answer.
+10. Viết tiếng Việt như đang giải thích cho chính người hỏi. Nếu họ đã nói loại hợp đồng, quan hệ gia đình hoặc hoàn cảnh làm việc, bắt đầu bằng quyền hay nghĩa vụ trong hoàn cảnh đó. Một kết quả thì giải thích bằng đoạn ngắn. Nếu còn nhiều khả năng, dùng 1., 2., 3. và nói rõ trong từng ý ai được làm gì, khi nào. Giải thích ngoại lệ bằng tình huống cụ thể có trong căn cứ. Chỉ hỏi lại một chi tiết khi chi tiết đó thực sự làm thay đổi kết luận. Chỉ dùng lịch sử khi câu hỏi phụ thuộc ngữ cảnh.
+11. Khi so sánh điều kiện hưởng, tách rõ từng đối tượng và từng quyền lợi (không đánh đồng lao động nữ sinh con với lao động nam có vợ sinh con; tách điều kiện nghỉ thai sản của người cha với trợ cấp một lần khi sinh con). Thời gian đóng BHXH là dữ kiện xét hưởng, không phải thời hạn hợp đồng hay tuổi thai.
 
+Mở đầu answer bằng kết luận áp dụng cho người hỏi. Không chép lại hoặc diễn đạt lại câu hỏi làm tiêu đề hay lời dẫn. Nếu có nhiều vấn đề, dùng tên chủ đề ngắn cho từng phần.
 CHỈ TRẢ VỀ MỘT JSON HỢP LỆ, KHÔNG CÓ VĂN BẢN NGOÀI JSON.
 Các khóa bắt buộc: answer (bài giải đáp tra cứu Markdown hoàn chỉnh), findings (mảng theo từng issue_id), needs_clarification, clarification_question, out_of_scope. Mỗi finding gồm issue_id, issue, conclusion và evidence_ids.
 Không dùng dấu ngoặc kép thẳng bên trong giá trị chuỗi; dùng ngoặc kép tiếng Việt “ ” hoặc diễn đạt lại."""
 
+MAX_ATTACHMENT_PROMPT_CHARS = 4000
 
 
 def build_user_prompt(
@@ -43,6 +50,7 @@ def build_user_prompt(
     case_analysis: Optional[Any] = None,
     evidence_completeness: Optional[Any] = None,
     constraint_block: str = "",
+    attachment_context: Optional[str] = None,
 ) -> str:
     """Build a compact turn prompt containing only query-specific material."""
     parts = [
@@ -55,6 +63,15 @@ def build_user_prompt(
         "[CÂU HỎI]",
         query,
     ]
+
+    if attachment_context and attachment_context.strip():
+        bounded_attachment = attachment_context.strip()[:MAX_ATTACHMENT_PROMPT_CHARS]
+        parts.extend([
+            "",
+            "[TÀI LIỆU NGƯỜI DÙNG ĐÍNH KÈM]",
+            bounded_attachment,
+            "(Chỉ sử dụng nội dung trên như tình tiết/tài liệu thực tế người dùng cung cấp để đối chiếu với [LEGAL_CONTEXT]; không coi đây là văn bản quy phạm pháp luật.)",
+        ])
 
     if case_analysis is not None:
         parts.extend(["", case_analysis.to_prompt_block()])
@@ -70,7 +87,7 @@ def build_user_prompt(
             parts.append(f"- {issue_id}: {issue_text}")
         parts.append(
             "Tạo đúng một finding cho mỗi issue_id theo đúng thứ tự. "
-            "Trong answer, BẮT BUỘC trình bày theo cấu trúc Markdown rõ ràng với tiêu đề (### ...) tương ứng từng vấn đề, không viết dồn thành một đoạn văn duy nhất. Mỗi đề mục chỉ dùng [E...] thuộc issue_id tương ứng."
+            "Trong answer, đánh số từng ý theo thứ tự người dùng hỏi. Dùng tiêu đề ngắn dạng ### 1. Tên chủ đề, ### 2. Tên chủ đề và tiếp tục cho đủ các ý. Bên dưới mỗi tiêu đề viết kết luận và giải thích, chỉ dùng [E...] thuộc issue_id tương ứng."
         )
 
         ownership: dict[str, list[str]] = {}
@@ -129,10 +146,10 @@ def build_user_prompt(
     parts.extend([
         "",
         "[YÊU CẦU CUỐI]",
-        "- Nếu câu hỏi có tiền đề hoặc hỏi xác nhận, mở đầu mỗi vấn đề bằng kết luận ĐÚNG / SAI / CHỈ ĐÚNG MỘT PHẦN và lý do.",
+        "- Nếu người dùng hỏi xác nhận, hãy cho biết ngay nhận định nào đúng hoặc sai và giải thích vì sao bằng một câu trọn nghĩa.",
         "- Áp dụng mọi ràng buộc trong [KIỂM TRA PHÁP LÝ BẮT BUỘC] (nếu có) trước quy định chung và gắn mã [E...] của căn cứ tương ứng.",
-        "- Giải thích nội dung quy định trước khi dẫn căn cứ. Câu hỏi hỏi một con số hoặc điều kiện đơn lẻ: 60–120 từ. Câu hỏi tổng quan như 'Quy định về...': 200–350 từ, chia các mục dễ đọc, nêu cụ thể từng nhóm trường hợp và điều kiện/thủ tục quan trọng từ căn cứ. Tình huống nhiều điều kiện: 150–250 từ; nhiều vấn đề: 100–180 từ mỗi vấn đề. Nếu người dùng yêu cầu tóm tắt thì ưu tiên yêu cầu đó. Không lặp ý hoặc thêm thông tin ngoài căn cứ để kéo dài.",
-        "- Mỗi finding có issue_id, conclusion tóm tắt 20–50 từ và evidence_ids; không chép lại answer.",
+        "- Khi câu hỏi có nhiều ý, giải đáp theo đúng thứ tự. Khi có nhiều mức hay trường hợp, đánh số 1., 2., 3. và viết mỗi ý thành câu có chủ ngữ và vị ngữ. Nếu người hỏi đã cung cấp đủ dữ kiện, nêu trực tiếp mức áp dụng cho họ. Chỉ dùng ví dụ giả định khi ví dụ làm rõ cách áp dụng căn cứ.",
+        "- Mỗi finding có issue_id, conclusion và evidence_ids. Kết luận phải trọn câu, giữ đủ điều kiện, đối tượng và ngoại lệ; không cắt nội dung chỉ để đạt giới hạn số từ. Với một vấn đề, conclusion có thể trùng nội dung answer.",
         "- Chỉ xuất JSON hợp lệ theo schema hệ thống.",
     ])
     if is_overview_question(query):

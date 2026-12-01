@@ -164,6 +164,7 @@ def test_evidence_selector_training_commitment_refund(parser, selector):
     assert "VBHN_18_2026#d35-k1" not in res.selected_chunk_ids
 
 
+@pytest.mark.local_data
 def test_context_builder_statutory_bridges_for_training(context_builder):
     # Case 1: Issue with only d6-k2-c should get d60-k1 and d60-k2 bridged
     cand_d6 = {

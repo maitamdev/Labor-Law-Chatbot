@@ -10,12 +10,13 @@ import difflib
 import json
 import re
 import unicodedata
-from collections import defaultdict
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
 from config.settings import ANCHOR_HARD_LOCK_ENABLED, PRODUCTION_CORPUS_PATH
-from rag.anchor_lock_policy import evaluate_anchor_hard_lock
+from rag.anchor_lock_policy import evaluate_anchor_hard_lock, material_facts, statutory_articles
+from rag.evidence_mapper import statutory_sort_key
 
 DEFAULT_ANCHORS = Path(__file__).resolve().parents[1] / "data/processed/qa_question_anchors.jsonl"
 CANTHO_SITUATIONS = Path(__file__).resolve().parents[1] / "data/processed/cantho_legal_situations.json"
@@ -27,6 +28,41 @@ def _normal(text: str) -> str:
 
 def _tokens(text: str) -> set[str]:
     return set(re.findall(r"\w+", _normal(text)))
+
+
+def _resolve_clause_intros(hints: list[dict], retrieved: list[dict]) -> list[dict]:
+    """A list introduction is context. Promote the independently retrieved points that state its rules."""
+    ranked = []
+    used = set()
+    for hint in hints:
+        cid = hint["chunk_id"]
+        if hint.get("content", "").rstrip().endswith(":") and re.fullmatch(r"[^#]+#d\w+(?:-k\w+)?", cid):
+            for item in retrieved:
+                child = item["chunk_id"]
+                if (child.startswith(cid + "-") and child not in used and item.get("content")
+                        and not item["content"].rstrip().endswith(":")):
+                    ranked.append(item)
+                    used.add(child)
+            # A heading by itself cannot support an eligibility decision.
+            continue
+        if cid not in used:
+            ranked.append(hint)
+            used.add(cid)
+    return ranked
+
+
+def _prioritize_specific_clause(query: str, clauses: list[dict]) -> None:
+    """Keep all clauses, but put a uniquely identified fact before unrelated siblings."""
+    if len(clauses) < 2 or re.search(r"nguyên văn|toàn (?:bộ|văn)|liệt kê", query, re.I):
+        return
+    boilerplate = set("có là với khi cho của vào và để này đó được không phải người sử dụng lao động làm việc "
+                      "hợp đồng điều khoản tại theo hoặc về thì là có thể các một những trong ra đối thực hiện".split())
+    terms = {w for w in _tokens(query) - boilerplate if w.isalpha() and len(w) > 1}
+    shared = [terms & _tokens(c.get("content", "")) for c in clauses]
+    unique = [sum(sum(term in other for other in shared) == 1 for term in words) for words in shared]
+    order = sorted(range(len(clauses)), key=lambda i: unique[i], reverse=True)
+    if unique[order[0]] >= 2 and unique[order[0]] - unique[order[1]] >= 2:
+        clauses.insert(0, clauses.pop(order[0]))
 
 
 class QuestionLawAnchorIndex:
@@ -48,18 +84,29 @@ class QuestionLawAnchorIndex:
         for row in self._load_cantho_anchor_rows():
             if _normal(row.get("question", "")) not in existing_norm:
                 anchors.append(row)
-        self._questions = [(row, _normal(row["question"]), _tokens(row["question"])) for row in anchors]
-        by_article: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-        by_id: dict[str, dict[str, Any]] = {}
-        for line in self.corpus_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            chunk = json.loads(line)
-            by_id[chunk["chunk_id"]] = chunk
-            if chunk.get("article_number") and chunk.get("doc_id") != "ND_12_2022":
-                by_article[(chunk["doc_id"], str(chunk["article_number"]))].append(chunk)
-        self._by_article = by_article
+        # Share the immutable corpus snapshot already used by ContextBuilder.
+        # Only conversational state is session-local; re-parsing all legal
+        # chunks for each new chat wastes memory and first-response time.
+        from rag.context_builder import ContextBuilder
+
+        cache = ContextBuilder(corpus_path=str(self.corpus_path))._corpus_cache or {}
+        self._by_article = {key: rows for key, rows in cache.get("by_article", {}).items() if key[0] != "ND_12_2022"}
+        by_id: dict[str, dict[str, Any]] = cache.get("by_id") or {}
         self._by_id = by_id
+        for row in anchors:
+            # Older reviewed rows used BL for the Labor Code. Resolve it only
+            # when the row names this law/article and the exact passage exists.
+            refs = {(ref["doc_id"], str(ref["article_number"])) for ref in row.get("law_anchors", [])}
+            ids = []
+            for cid in row.get("reviewed_chunk_ids") or []:
+                if cid.startswith("BL#"):
+                    canonical = "VBHN_18_2026" + cid[2:]
+                    passage = by_id.get(canonical, {})
+                    if (passage.get("doc_id"), str(passage.get("article_number"))) in refs:
+                        cid = canonical
+                ids.append(cid)
+            row["reviewed_chunk_ids"] = ids
+        self._questions = [(row, _normal(row["question"]), _tokens(row["question"])) for row in anchors]
 
     @staticmethod
     def _load_cantho_anchor_rows() -> list[dict[str, Any]]:
@@ -107,12 +154,13 @@ class QuestionLawAnchorIndex:
         if len(q_tokens) < min_overlap:
             return []
         shortlist: list[tuple[float, dict[str, Any], str]] = []
+        query_facts = material_facts(q_text)
         for row, text, tokens in self._questions:
             overlap = len(q_tokens & tokens)
             containment = overlap / max(1, len(tokens))
-            if overlap >= min_overlap and containment >= min_contain:
+            if overlap >= min_overlap and containment >= min_contain and material_facts(text) == query_facts:
                 shortlist.append((containment, row, text))
-        shortlist.sort(key=lambda item: item[0], reverse=True)
+        shortlist.sort(key=lambda item: (item[2] == q_text, item[0]), reverse=True)
         ranked: list[tuple[dict[str, Any], float, float]] = []
         for containment, row, text in shortlist[:25]:
             seq_sim = difflib.SequenceMatcher(None, q_text, text).ratio()
@@ -132,7 +180,7 @@ class QuestionLawAnchorIndex:
     def chunks_for_confident_statutory_lock(
         self,
         query: str,
-        limit: int = 6,
+        limit: int = 12,
         retrieval_candidates: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Hard-lock only on high-precision pattern match + retrieval agreement."""
@@ -142,6 +190,14 @@ class QuestionLawAnchorIndex:
         if not ranked:
             return []
         row, score, seq_sim = ranked[0]
+        anchor_arts = {str(a["article_number"]) for a in row.get("law_anchors", [])}
+        q_low = (query or "").lower()
+        # Guard against noisy Điều 5 general-rights anchor overriding minor/student labor regime (Điều 143-147)
+        if any(
+            k in q_low
+            for k in ("học sinh", "chưa thành niên", "trẻ em", "dưới 15 tuổi", "chưa đủ 15 tuổi", "chưa đến 15 tuổi", "< 15 tuổi", "dưới 18 tuổi", "chưa đủ 18 tuổi")
+        ) and not anchor_arts.intersection({"143", "144", "145", "146", "147"}):
+            return []
         runner_up = None
         if len(ranked) > 1:
             q0 = _normal(row.get("question", ""))
@@ -159,37 +215,99 @@ class QuestionLawAnchorIndex:
         )
         if not decision.allow_lock:
             return []
-        chunks = self.nominate(query, limit=limit)
+        reviewed = list(dict.fromkeys(row.get("reviewed_chunk_ids") or []))
+        retrieved = retrieval_candidates or []
+        if reviewed:
+            # Same article is insufficient: sibling points can govern different people.
+            # A reviewed answer with multiple provisions needs support for every one.
+            found_ids = {item.get("chunk_id", "") for item in retrieved}
+            if len(reviewed) > limit or not all(
+                any(cid == ref or cid.startswith(ref + "-") for cid in found_ids) for ref in reviewed
+            ):
+                return []
+            nominated = self.lookup_chunk_ids(reviewed)
+            if len(nominated) != len(reviewed):
+                return []
+            # A verified reference can designate a complete enumerated clause.
+            # Supply its points, without pulling in neighboring clauses.
+            expanded = []
+            for item in nominated:
+                meta = item["metadata"]
+                if not meta.get("point") and meta.get("clause_number") and item["content"].rstrip().endswith(":"):
+                    article = (self._by_article or {}).get((meta["doc_id"], str(meta["article_number"])), [])
+                    points = [p["chunk_id"] for p in article if p.get("point")
+                              and str(p.get("clause_number")) == str(meta["clause_number"])]
+                    if not points:
+                        return []
+                    expanded.extend(self.lookup_chunk_ids(points))
+                else:
+                    expanded.append(item)
+            nominated = expanded
+        else:
+            nominated = self.nominate(query, limit=limit)
+        chunks = _resolve_clause_intros(nominated, retrieved)
+        if len(chunks) > limit:
+            return []
         if not chunks:
             return []
-        anchor_arts = {str(a["article_number"]) for a in row.get("law_anchors", [])}
-        chunk_arts = {
-            str((c.get("metadata") or {}).get("article_number") or "")
-            for c in chunks
-        }
-        if anchor_arts and not anchor_arts.intersection(chunk_arts):
+        anchors = statutory_articles(row.get("law_anchors") or ())
+        selected = statutory_articles(chunks)
+        if not (anchors & selected) or (not reviewed and not anchors.issubset(selected)):
             return []
         return chunks
 
-    def nominate(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
+    def nominate(self, query: str, limit: int = 12) -> list[dict[str, Any]]:
         row = self.matching_question(query)
         if not row:
+            return []
+        anchor_arts = {str(a["article_number"]) for a in row.get("law_anchors", [])}
+        q_low = (query or "").lower()
+        if any(
+            k in q_low
+            for k in ("học sinh", "chưa thành niên", "trẻ em", "dưới 15 tuổi", "chưa đủ 15 tuổi", "chưa đến 15 tuổi", "< 15 tuổi", "dưới 18 tuổi", "chưa đủ 18 tuổi")
+        ) and "5" in anchor_arts and not anchor_arts.intersection({"143", "144", "145", "146", "147"}):
             return []
         self._load()
         assert self._by_article is not None
         assert self._by_id is not None
         q_tokens = _tokens(query)
-        nominated = [self._by_id[chunk_id] for chunk_id in row.get("reviewed_chunk_ids", []) if chunk_id in self._by_id]
-        for ref in row.get("law_anchors", []):
+        reviewed_ids = [chunk_id for chunk_id in row.get("reviewed_chunk_ids", []) if chunk_id in self._by_id]
+        nominated = [self._by_id[chunk_id] for chunk_id in reviewed_ids]
+
+        law_anchors = row.get("law_anchors", []) or []
+        per_anchor_clauses: list[list[dict[str, Any]]] = []
+        for ref in law_anchors:
             key = (ref["doc_id"], str(ref["article_number"]))
             chunks = self._by_article.get(key, [])
-            ranked = sorted(
-                chunks,
-                key=lambda chunk: len(q_tokens & _tokens((chunk.get("article_title") or "") + " " + (chunk.get("content") or ""))),
-                reverse=True,
-            )
-            per_art = 3 if len(row.get("law_anchors", [])) > 2 else 2
-            nominated.extend(ranked[:per_art])
+            # Prefer full clause-level chunks (which already contain all sub-points)
+            # so sub-point fragments never crowd out sibling clauses.
+            clause_chunks = [c for c in chunks if not c.get("point")] or list(chunks)
+            clause_chunks.sort(key=lambda c: statutory_sort_key(c.get("clause_number")))
+            _prioritize_specific_clause(query, clause_chunks)
+            per_anchor_clauses.append(clause_chunks)
+
+        remaining_budget = max(0, limit - len(nominated))
+        total_anchor_clauses = sum(len(grp) for grp in per_anchor_clauses)
+        if total_anchor_clauses > remaining_budget:
+            n_anchors = max(1, len(per_anchor_clauses))
+            per_art = max(3, (max(limit, 6) + n_anchors - 1) // n_anchors)
+            for i, grp in enumerate(per_anchor_clauses):
+                ranked = sorted(
+                    grp,
+                    key=lambda chunk: (
+                        len(q_tokens & _tokens((chunk.get("article_title") or "") + " " + (chunk.get("content") or ""))),
+                    ),
+                    reverse=True,
+                )
+                chosen = ranked[:per_art]
+                chosen.sort(key=lambda c: statutory_sort_key(c.get("clause_number")))
+                per_anchor_clauses[i] = chosen
+
+        # A long first article must not consume every context slot before the
+        # clauses of the second issue. Preserve the order within each article.
+        for tranche in zip_longest(*per_anchor_clauses):
+            nominated.extend(chunk for chunk in tranche if chunk is not None)
+
         seen = set()
         results = []
         for chunk in nominated:
@@ -226,5 +344,13 @@ class QuestionLawAnchorIndex:
         nominated = self.nominate(query, limit=limit)
         if not nominated:
             return candidates
-        seen = {item["chunk_id"] for item in nominated}
-        return nominated + [item for item in candidates if item.get("chunk_id") not in seen]
+        # Promote hints only within independently retrieved articles. A suggested
+        # sibling can help, but the hint must not supply its own corroboration.
+        articles = statutory_articles(candidates[:12])
+        hits = {item["chunk_id"]: item for item in candidates}
+        supported = _resolve_clause_intros(
+            [hits.get(item["chunk_id"], item) for item in nominated if statutory_articles((item,)) & articles],
+            candidates[:12],
+        )[:limit]
+        seen = {item["chunk_id"] for item in supported}
+        return supported + [item for item in candidates if item.get("chunk_id") not in seen]

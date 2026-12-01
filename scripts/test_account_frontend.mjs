@@ -1,15 +1,21 @@
 // DOM interaction tests, no browser or external account is used.
-import {JSDOM} from '../storage/test_tools/node_modules/jsdom/lib/api.js';
+import {JSDOM} from 'jsdom';
 import {readFile} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 
-const fixtures=JSON.parse(await readFile(new URL('../storage/test_tools/ui-fixtures.json',import.meta.url),'utf8'));
+const localPython = fileURLToPath(new URL(process.platform === 'win32' ? '../.venv/Scripts/python.exe' : '../.venv/bin/python', import.meta.url));
+const python = process.env.PYTHON || (existsSync(localPython) ? localPython : 'python');
+const renderer = fileURLToPath(new URL('./render_account_fixtures.py', import.meta.url));
+const fixtures = JSON.parse(execFileSync(python, ['-B', renderer], {encoding: 'utf8'}));
 const source=await readFile(new URL('../ui/frontend/approved.js',import.meta.url),'utf8');
 const portalSource=await readFile(new URL('../ui/frontend/portal.js',import.meta.url),'utf8');
 const approved=(await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'))).default;
 const portal=(await import('data:text/javascript;base64,'+Buffer.from(portalSource).toString('base64'))).default;
 let passed=0;
-function setup(markup,widget=approved,messages=[]) {
+function setup(markup,widget=approved,messages=[],data={}) {
   const dom=new JSDOM('<div id="host"><div class="portal-mount"></div></div>',{url:'http://localhost/',pretendToBeVisual:true});
   const win=dom.window;
   win.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
@@ -20,11 +26,53 @@ function setup(markup,widget=approved,messages=[]) {
   globalThis.NodeFilter=win.NodeFilter;
   globalThis.CSS={escape:s=>String(s).replace(/[^a-zA-Z0-9_-]/g,'_')};
   const calls=[];
-  const cleanup=widget({parentElement:win.document.querySelector('#host'),data:{markup,messages,conversation_id:'test'},setTriggerValue:(name,value)=>calls.push(value)});
+  const cleanup=widget({parentElement:win.document.querySelector('#host'),data:{markup,messages,conversation_id:'test',...data},setTriggerValue:(name,value)=>calls.push(value)});
   return {win,doc:win.document,calls,dispose:cleanup,cleanup:()=>{cleanup();dom.window.close();}};
 }
 function test(name,fn){fn();passed++;console.log('PASS '+name);}
 function submit(ctx,form){form.dispatchEvent(new ctx.win.Event('submit',{bubbles:true,cancelable:true}));}
+
+test('registration opens privacy and terms without sending or clearing the form',()=>{
+  const ctx=setup(fixtures.home,approved,[],{support_email:'privacy+requests@example.test'});
+  try {
+    ctx.doc.querySelector('[data-auth-open=register]').click();
+    const auth=ctx.doc.querySelector('.auth-dialog');
+    const info=ctx.doc.querySelector('.info-dialog');
+    const email=auth.querySelector('[name=username]');
+    email.value='new@example.test';
+    auth.querySelector('[data-dialog=policy]').click();
+    assert.equal(info.open,true);
+    assert.match(info.textContent,/mã tài khoản/);
+    assert.equal(info.querySelector('a').getAttribute('href'),'mailto:privacy%2Brequests@example.test');
+    info.querySelector('.dialog-close').click();
+    auth.querySelector('[data-dialog=terms]').click();
+    assert.match(info.querySelector('h2').textContent,/Điều khoản sử dụng/);
+    info.querySelector('.dialog-close').click();
+    assert.equal(auth.open,true);
+    assert.equal(email.value,'new@example.test');
+    assert.equal(ctx.calls.length,0);
+  } finally {ctx.cleanup();}
+});
+
+test('reattaching opens the file picker and preserves an existing draft',()=>{
+  const ctx=setup(fixtures.home,approved,[{id:'q',role:'user',content:'Kiểm tra hợp đồng'},{id:'a',role:'assistant',content:'Căn cứ'}]);
+  try {
+    const pane=ctx.doc.querySelector('[data-pane="chat"]');
+    const button=ctx.doc.createElement('button');
+    button.dataset.reattach='a';
+    pane.append(button);
+    const input=pane.querySelector('textarea');
+    let filePicks=0;
+    pane.querySelector('.vl-file-input').click=()=>filePicks++;
+    button.click();
+    assert.equal(input.value,'Kiểm tra hợp đồng');
+    input.value='Một câu hỏi đang soạn';
+    button.click();
+    assert.equal(input.value,'Một câu hỏi đang soạn');
+    assert.equal(filePicks,2);
+    assert.equal(ctx.calls.length,0);
+  } finally { ctx.cleanup(); }
+});
 
 test('AI appears first; login opens only on click',()=>{
   const ctx=setup(fixtures.home);assert.equal(ctx.doc.querySelector('.auth-dialog').open,false);
@@ -76,6 +124,7 @@ test('a stale admin timeout cannot cover a newly rendered page',()=>{
     win.document.querySelector('.admin-nav[data-route]').click();
     assert.equal(win.document.querySelector('.portal-mount').getAttribute('aria-busy'),'true');
     render(fixtures['admin-documents']);
+    assert.ok(win.document.querySelector('.admin-nav.active[data-route="admin-documents"]'));
     staleCallback(); // Simulate a timeout already queued when Streamlit replaces the view.
     assert.equal(win.document.querySelector('.portal-mount').getAttribute('aria-busy'),'false');
     assert.equal(win.document.querySelector('.portal-client-error'),null);
@@ -124,4 +173,101 @@ test('late navigation renders cannot replace the latest selected view',()=>{
   assert.equal(ctx.doc.querySelector('.vl-app').dataset.view,'chat');
   dispose();ctx.cleanup();
 });
+test('long completed answers are visible immediately without a typing delay',()=>{
+  const parsed=new JSDOM(fixtures.chat);
+  const article=parsed.window.document.querySelector('.assistant-message');
+  const fullText='Nguyên văn điều khoản và các điều kiện áp dụng. '.repeat(500);
+  article.setAttribute('data-typing','true');article.classList.add('is-typing');
+  article.querySelector('.answer-markdown').textContent=fullText;
+  const ctx=setup(parsed.window.document.body.innerHTML);
+  assert.equal(ctx.doc.querySelector('.answer-markdown').textContent,fullText);
+  assert.equal(ctx.doc.querySelector('.assistant-message').classList.contains('is-typing'),false);
+  assert.equal(ctx.doc.querySelector('[data-typing]'),null);
+  ctx.cleanup();parsed.window.close();
+});
+test('profile history stays open on a chat redraw and closes on selection or account change',()=>{
+  const ctx=setup(fixtures.chat,approved,[],{conversation_id:'owner-a:c1',open_history:true});
+  let dispose=ctx.dispose;
+  const dialog=()=>ctx.doc.querySelector('.info-dialog');
+  const redraw=(conversation_id,open_history=false)=>{
+    dispose();
+    dispose=approved({parentElement:ctx.doc.querySelector('#host'),
+      data:{markup:fixtures.chat,messages:[],conversation_id,open_history},
+      setTriggerValue:(_name,value)=>ctx.calls.push(value)});
+  };
+  try {
+    assert.equal(dialog().open,true);
+    redraw('owner-a:c1');
+    dialog().querySelector('button[data-conversation="c1"]').click();
+    assert.equal(ctx.calls.at(-1).type,'switch');
+    assert.equal(ctx.calls.at(-1).id,'c1');
+    assert.equal(dialog().open,false);
+    redraw('owner-a:c1',true);
+    redraw('owner-b:c1');
+    assert.equal(dialog().open,false);
+    assert.equal(dialog().querySelector('.dialog-body').textContent,'');
+  } finally {dispose();ctx.win.close();}
+});
+function withAttachmentReaders(fn) {
+  const original = globalThis.FileReader;
+  const readers = [];
+  globalThis.FileReader = class {
+    constructor() { this.readyState=0; readers.push(this); }
+    readAsDataURL(file) { this.file=file; this.readyState=1; }
+    abort() { this.readyState=2; this.aborted=true; this.onabort?.(); }
+    finish() { this.readyState=2; this.result='data:text/plain;base64,Y29udHJhY3Q='; this.onload?.(); }
+  };
+  const ctx = setup(fixtures.home);
+  const form = ctx.doc.querySelector('.composer');
+  const fileInput = form.querySelector('.vl-file-input');
+  const choose = (name, size=8) => {
+    Object.defineProperty(fileInput, 'files', {configurable:true, value:[{name,size,type:'text/plain'}]});
+    fileInput.dispatchEvent(new ctx.win.Event('change',{bubbles:true}));
+    return readers.at(-1);
+  };
+  try { fn(ctx, form, choose, readers); }
+  finally { ctx.cleanup(); globalThis.FileReader=original; }
+}
+test('attachment submission waits for the file read to finish',()=>withAttachmentReaders((ctx,form,choose)=>{
+  const reader=choose('contract.txt');
+  form.querySelector('textarea').value='Review this document';
+  submit(ctx,form);
+  assert.equal(ctx.calls.length,0);
+  assert.equal(form.querySelector('textarea').value,'Review this document');
+  assert.match(form.querySelector('.preview-size').textContent,/Đang đọc/);
+  reader.finish();submit(ctx,form);
+  assert.equal(ctx.calls[0].attachment.name,'contract.txt');
+}));
+test('late reads cannot replace the most recently selected attachment',()=>withAttachmentReaders((ctx,form,choose)=>{
+  const first=choose('old.txt'), second=choose('new.txt');
+  assert.equal(first.aborted,true);
+  second.finish();first.finish();
+  assert.equal(form.querySelector('.preview-name').textContent,'new.txt');
+  submit(ctx,form);assert.equal(ctx.calls[0].attachment.name,'new.txt');
+}));
+test('removing a pending attachment prevents a late callback from restoring it',()=>withAttachmentReaders((ctx,form,choose)=>{
+  const reader=choose('removed.txt');
+  form.querySelector('.preview-remove').click();reader.finish();
+  assert.equal(reader.aborted,true);
+  assert.equal(form.querySelector('.composer-attachment-bar').style.display,'none');
+  submit(ctx,form);assert.equal(ctx.calls.length,0);
+}));
+test('a disposed component ignores attachment callbacks',()=>withAttachmentReaders((ctx,form,choose)=>{
+  const reader=choose('old-render.txt');
+  ctx.dispose();reader.finish();
+  assert.equal(reader.aborted,true);
+  assert.equal(ctx.calls.length,0);
+  assert.notEqual(form.querySelector('.preview-size').textContent,'8 B');
+}));
+test('invalid replacement cannot silently submit the previous attachment',()=>withAttachmentReaders((ctx,form,choose)=>{
+  choose('old.txt').finish();choose('program.exe');
+  submit(ctx,form);assert.equal(ctx.calls.length,0);
+  assert.equal(form.querySelector('.composer-attachment-bar').style.display,'none');
+}));
+test('file read errors allow retry without a stuck composer',()=>withAttachmentReaders((ctx,form,choose)=>{
+  const reader=choose('broken.txt');reader.onerror();
+  assert.equal(form.querySelector('.composer-attachment-bar').style.display,'none');
+  choose('retry.txt').finish();submit(ctx,form);
+  assert.equal(ctx.calls[0].attachment.name,'retry.txt');
+}));
 console.log(`${passed} frontend interaction checks passed.`);

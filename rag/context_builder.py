@@ -16,7 +16,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from config.settings import PRODUCTION_CORPUS_PATH, PROJECT_ROOT
-from rag.evidence_mapper import EvidenceBlock, EvidenceMapper
+from ingestion.cleaner import strip_gazette_signature_details
+from rag.benefit_evidence import index_benefit_headings
+from rag.birth_leave_intent import maternity_return_timing
+from rag.evidence_mapper import (
+    EvidenceBlock,
+    EvidenceMapper,
+    parse_statutory_num,
+    statutory_sort_key,
+)
+from rag.legal_time import EventTime, assess_source, query_event_time, resolve_source_version
+from rag.statutory_reference import definition_head, index_article_titles
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +66,17 @@ class ContextBuilder:
         """Loads canonical legal documents corpus for hierarchy completion and statutory bridges."""
         path = Path(self.corpus_path)
         if not path.is_file():
+            self.corpus_revision = (str(path), 0, 0)
             self._corpus_cache = {"by_id": {}, "by_article": {}, "by_clause": {}, "clause_parent": {}}
             return
         stat = path.stat()
+        self.corpus_revision = (str(path), stat.st_mtime_ns, stat.st_size)
         self._corpus_cache = self._load_corpus(str(path), stat.st_mtime_ns, stat.st_size)
+
+    def refresh_corpus_revision(self) -> Tuple[Any, ...]:
+        """Re-stat corpus file so live updates reload cache and invalidate AnswerCache."""
+        self._ensure_corpus_loaded()
+        return self.corpus_revision
 
     @staticmethod
     @lru_cache(maxsize=8)
@@ -69,6 +86,8 @@ class ContextBuilder:
         by_article: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         by_clause: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
         clause_parent: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        definitions: dict[str, list[str]] = {}
+        choice_clauses: list[dict] = []
 
         try:
             with open(corpus_file, "r", encoding="utf-8") as f:
@@ -83,6 +102,13 @@ class ContextBuilder:
                     pt = str(item.get("point") or "").strip()
 
                     by_id[cid] = item
+                    if art_num and not item.get("scope_excluded"):
+                        defined = definition_head(item.get("content") or "")
+                        if defined:
+                            definitions.setdefault(defined[0], []).append(cid)
+                        body = item.get("content") or ""
+                        if "được lựa chọn" in body and " hoặc " in body and len(body) <= 700:
+                            choice_clauses.append(item)
 
                     if doc_id and art_num:
                         art_key = (doc_id, art_num)
@@ -104,6 +130,10 @@ class ContextBuilder:
                 "by_article": by_article,
                 "by_clause": by_clause,
                 "clause_parent": clause_parent,
+                "benefit_headings": index_benefit_headings(by_id.values()),
+                "definitions": definitions,
+                "article_titles": index_article_titles(by_id.values()),
+                "choice_clauses": choice_clauses,
             }
         except Exception as e:
             logger.error(f"Error loading corpus in ContextBuilder: {e}")
@@ -122,6 +152,7 @@ class ContextBuilder:
         chunk: Dict[str, Any],
         evidence_idx: int,
         issue_id: Optional[str] = None,
+        event_time: Optional[EventTime] = None,
     ) -> EvidenceBlock:
         """Converts a raw chunk into a self-contained, compact statutory evidence block."""
         cid = chunk.get("chunk_id", "")
@@ -141,14 +172,63 @@ class ContextBuilder:
         # If chunk is a Point (e.g. Điều 35 Khoản 1 Điểm b), attach parent Clause lead-in text directly
         raw_content = chunk.get("content", "").strip()
         unified_content = raw_content
+        source_ids = [cid]
+        def applicable(row):
+            return resolve_source_version(row, event_time, self._get_chunk_by_id) if row and event_time else row
 
-        if pt and cl_num and art_num and doc_id:
+        def applicable_group(rows) -> list[dict]:
+            versions = []
+            for row in rows:
+                selected = applicable(row)
+                if not selected:
+                    return []
+                versions.append(selected)
+            return versions
+
+        if not cl_num and art_num and doc_id and raw_content.endswith(":"):
+            # Article-level lead-ins (e.g. probation, dismissal) are not a
+            # complete rule until all their numbered clauses are included.
+            rows = (self._corpus_cache or {}).get('by_article', {}).get((doc_id, str(art_num)), [])
+            clauses = sorted((row for row in rows if row.get('clause_number') and not row.get('point')),
+                             key=lambda row: statutory_sort_key(row.get('clause_number')))
+            versions = applicable_group(clauses)
+            if versions:
+                children_blocks = [self._create_compact_evidence_block(row, evidence_idx, issue_id, event_time)
+                                   for row in versions]
+                if all(b.content and not b.content.endswith(":") for b in children_blocks):
+                    unified_content = '\n'.join([raw_content, *(b.content for b in children_blocks)])
+                    source_ids.extend(key for b in children_blocks for key in b.source_chunk_ids)
+        elif pt and cl_num and art_num and doc_id:
+            # Some decrees nest d1), d2) inside d), all stored as separate points.
+            # A heading alone omits its exceptions; a nested point alone loses its condition.
+            group = re.fullmatch(r"([a-zđ])(\d*)", str(pt))
+            if group and (group[2] or raw_content.endswith(":")):
+                clause_rows = (self._corpus_cache or {}).get("by_clause", {}).get((doc_id, str(art_num), str(cl_num)), [])
+                if group[2]:
+                    heading = next((r for r in clause_rows if r.get("point") == group[1]), None)
+                    if heading and heading["content"].strip().endswith(":"):
+                        version = applicable(heading)
+                        if version:
+                            unified_content = version["content"].strip() + "\n" + raw_content
+                            source_ids.insert(0, version["chunk_id"])
+                else:
+                    children = sorted((r for r in clause_rows if re.fullmatch(
+                        re.escape(group[1]) + r"\d+", str(r.get("point") or ""))),
+                        key=lambda r: int(r["point"][1:]))
+                    versions = applicable_group(children)
+                    if versions:
+                        unified_content = "\n".join([raw_content, *(r["content"].strip() for r in versions)])
+                        source_ids.extend(r["chunk_id"] for r in versions)
             parent_chunk = self._get_clause_parent(doc_id, str(art_num), str(cl_num))
             if parent_chunk:
-                parent_text = parent_chunk.get("content", "").strip()
-                # If parent lead-in ends with colon, attach
-                if parent_text and not raw_content.startswith(parent_text[:30]):
-                    unified_content = f"{parent_text}\n{raw_content}"
+                version = applicable(parent_chunk)
+                parent_text = (version or {}).get("content", "").strip()
+                # A reviewed point can remain applicable when a sibling changes
+                # and the complete parent no longer applies. Keep the verified
+                # point on its own in that case.
+                if version and parent_text and unified_content and not unified_content.startswith(parent_text[:30]):
+                    unified_content = f"{parent_text}\n{unified_content}"
+                    source_ids.insert(0, version["chunk_id"])
         elif cl_num and art_num and doc_id and raw_content.endswith(":"):
             # A clause lead-in is incomplete without its enumerated points.
             # Keep them under the cited clause, within the normal character
@@ -160,22 +240,26 @@ class ContextBuilder:
                 if (child.get("metadata") or child).get("point")
             ]
             points.sort(key=lambda child: str((child.get("metadata") or child).get("point")).replace("đ", "d~"))
-            texts = [str(child.get("content") or "").strip() for child in points]
-            unified_content = "\n".join(dict.fromkeys([raw_content] + [text for text in texts if text]))
+            versions = applicable_group(points)
+            if versions:
+                texts = [str(child.get("content") or "").strip() for child in versions]
+                unified_content = "\n".join(dict.fromkeys([raw_content] + [text for text in texts if text]))
+                source_ids.extend(child["chunk_id"] for child in versions if child.get("content", "").strip())
 
         return EvidenceBlock(
             evidence_id=f"E{evidence_idx}",
             chunk_id=cid,
             document_no=doc_no,
             document_title=doc_title,
-            article_number=int(art_num) if art_num is not None and str(art_num).isdigit() else None,
+            article_number=parse_statutory_num(art_num),
             article_title=art_title,
-            clause_number=int(cl_num) if cl_num is not None and str(cl_num).isdigit() else None,
+            clause_number=parse_statutory_num(cl_num),
             point=pt,
-            content=unified_content,
+            content=strip_gazette_signature_details(unified_content),
             source_url=official_src,
             page_number=int(p_start) if p_start is not None and str(p_start).isdigit() else None,
             issue_id=issue_id,
+            source_chunk_ids=tuple(dict.fromkeys(source_ids)),
         )
 
     def build_context(
@@ -183,10 +267,12 @@ class ContextBuilder:
         retrieved_chunks: List[Dict[str, Any]],
         multi_issue_candidates: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         enforce_statutory_bridge: bool = True,
-        expand_siblings: bool = True,
+        expand_siblings: bool = False,
         allow_repealed: bool = False,
         query: str = "",
         priority_chunk_ids: Optional[List[Tuple[str, Optional[str]]]] = None,
+        issue_queries: Optional[Dict[str, str]] = None,
+        require_corpus_match: bool = False,
     ) -> FormattedContext:
         """Builds organized, compact legal evidence blocks labeled [E1], [E2], ...
         
@@ -200,8 +286,16 @@ class ContextBuilder:
                 constraint engine. They are placed first so protective provisions
                 always survive the context budget.
         """
+        self._ensure_corpus_loaded()
         priority_set: Set[str] = {cid for cid, _ in (priority_chunk_ids or [])}
         query_lc = (query or "").lower()
+
+        @lru_cache(maxsize=None)
+        def allows_contract_bridge(owner):
+            from rag.service_contract_vs_labor_contract import asks_about_contract_formation
+            wording = (issue_queries or {}).get(owner, query)
+            return not wording or asks_about_contract_formation(wording)
+
         if not retrieved_chunks and not multi_issue_candidates and not priority_chunk_ids:
             return FormattedContext(
                 prompt_context="[KHÔNG CÓ DỮ LIỆU PHÁP LUẬT NÀO ĐƯỢC TRUY XUẤT]",
@@ -217,27 +311,36 @@ class ContextBuilder:
         seen_cids: Set[str] = set()
 
         # 1. Per-issue evidence selection if multi-issue compound query
+        # Primary locked/retrieved chunks are ALWAYS inserted BEFORE sibling clauses
+        # so sibling completion never evicts primary evidence winners.
+        corpus_by_id = (self._corpus_cache or {}).get("by_id", {})
         if multi_issue_candidates:
+            primary_ids = {row.get("chunk_id") for rows in multi_issue_candidates.values() for row in rows}
             for issue_id, candidates in multi_issue_candidates.items():
                 issue_count = 0
-                issue_pool: List[Dict[str, Any]] = []
+                primary_pool: List[Dict[str, Any]] = []
+                sibling_pool: List[Dict[str, Any]] = []
+                expanded_art_keys: Set[Tuple[str, str]] = set()
                 for c in candidates:
-                    issue_pool.append(c)
-                    if expand_siblings:
+                    primary_pool.append(c)
+                    seed_cid = str(c.get("chunk_id") or "")
+                    if expand_siblings and seed_cid in corpus_by_id:
                         meta = c.get("metadata") or c
                         doc_id = meta.get("doc_id")
                         art_num = meta.get("article_number")
-                        cl_num = meta.get("clause_number")
-                        pt = meta.get("point")
-                        if doc_id and art_num and cl_num and pt:
-                            cl_key = (doc_id, str(art_num), str(cl_num))
-                            cache = self._corpus_cache or {}
-                            siblings = cache.get("by_clause", {}).get(cl_key, [])
-                            for sib in siblings:
-                                if sib.get("chunk_id") != c.get("chunk_id"):
-                                    issue_pool.append(sib)
+                        if doc_id and art_num and (doc_id, str(art_num)) not in expanded_art_keys:
+                            expanded_art_keys.add((doc_id, str(art_num)))
+                            rows = (self._corpus_cache or {}).get("by_article", {}).get((doc_id, str(art_num)), [])
+                            clause_sibs = [
+                                r for r in rows
+                                if r.get("clause_number") and not r.get("point")
+                            ]
+                            if 1 < len(clause_sibs) <= 8:
+                                clause_sibs.sort(key=lambda r: statutory_sort_key(r.get("clause_number")))
+                                # A later issue may own this clause as its primary source.
+                                sibling_pool.extend(row for row in clause_sibs if row["chunk_id"] not in primary_ids)
 
-                for c in issue_pool:
+                for c in primary_pool + sibling_pool:
                     cid = c.get("chunk_id", "")
                     if cid and cid not in seen_cids:
                         seen_cids.add(cid)
@@ -246,31 +349,67 @@ class ContextBuilder:
                         if issue_count >= self.max_per_issue_blocks:
                             break
         else:
-            # Single-issue: gather candidates with optional sibling expansion
-            candidate_pool: List[Dict[str, Any]] = []
+            # Single-issue: lock all primary retrieved chunks first, then fill
+            # remaining budget with sibling clauses of selected articles so
+            # qualifying/exception clauses on the same article are not omitted.
+            # When retrieved_chunks are numbered clauses of a single article (<= 12 clauses,
+            # e.g. Điều 154 BLLĐ with 10 clauses k1..k8, k8a, k9), allow completing all clauses
+            # of that article without truncating at 8 (still bounded by max_context_chars).
+            unique_input_articles = {
+                (
+                    str((c.get("metadata") or c).get("doc_id") or ""),
+                    str((c.get("metadata") or c).get("article_number") or ""),
+                )
+                for c in retrieved_chunks
+                if (c.get("metadata") or c).get("doc_id") and (c.get("metadata") or c).get("article_number")
+            }
+            single_article_mode = len(unique_input_articles) == 1
+            effective_max_chunks = (
+                max(self.max_chunks, min(12, len(retrieved_chunks)))
+                if single_article_mode
+                else self.max_chunks
+            )
             for c in retrieved_chunks:
-                candidate_pool.append(c)
-                if expand_siblings:
-                    meta = c.get("metadata") or c
-                    doc_id = meta.get("doc_id")
-                    art_num = meta.get("article_number")
-                    cl_num = meta.get("clause_number")
-                    pt = meta.get("point")
-                    if doc_id and art_num and cl_num and pt:
-                        cl_key = (doc_id, str(art_num), str(cl_num))
-                        cache = self._corpus_cache or {}
-                        siblings = cache.get("by_clause", {}).get(cl_key, [])
-                        for sib in siblings:
-                            if sib.get("chunk_id") != c.get("chunk_id"):
-                                candidate_pool.append(sib)
-
-            for c in candidate_pool:
                 cid = c.get("chunk_id", "")
                 if cid and cid not in seen_cids:
                     seen_cids.add(cid)
                     selected_chunks.append((c, None))
-                    if len(selected_chunks) >= self.max_chunks:
+                    if len(selected_chunks) >= effective_max_chunks:
                         break
+
+            if expand_siblings:
+                expanded_art_keys_single: Set[Tuple[str, str]] = set()
+                for c in list(retrieved_chunks):
+                    seed_cid = str(c.get("chunk_id") or "")
+                    if seed_cid not in corpus_by_id:
+                        continue
+                    meta = c.get("metadata") or c
+                    doc_id = meta.get("doc_id")
+                    art_num = meta.get("article_number")
+                    if not (doc_id and art_num):
+                        continue
+                    art_key = (str(doc_id), str(art_num))
+                    if art_key in expanded_art_keys_single:
+                        continue
+                    expanded_art_keys_single.add(art_key)
+                    rows = (self._corpus_cache or {}).get("by_article", {}).get(art_key, [])
+                    clause_sibs = [
+                        r for r in rows
+                        if r.get("clause_number") and not r.get("point")
+                    ]
+                    sib_cap = 12 if single_article_mode else 8
+                    sib_budget = max(effective_max_chunks, min(12, len(clause_sibs))) if single_article_mode else effective_max_chunks
+                    if len(selected_chunks) >= sib_budget:
+                        break
+                    if 1 < len(clause_sibs) <= sib_cap:
+                        clause_sibs.sort(key=lambda r: statutory_sort_key(r.get("clause_number")))
+                        for sib in clause_sibs:
+                            scid = sib.get("chunk_id", "")
+                            if scid and scid not in seen_cids:
+                                seen_cids.add(scid)
+                                selected_chunks.append((sib, None))
+                                if len(selected_chunks) >= sib_budget:
+                                    break
 
         # 2. Statutory Bridge & Canonical Provision Pairing:
         # 2a. If Điều 7 NĐ 145 (flight crew) is present, ensure BLLĐ Điều 35k1d is also present!
@@ -416,7 +555,7 @@ class ContextBuilder:
                 d_id = str(meta.get("doc_id", ""))
                 a_num = str(meta.get("article_number", ""))
                 c_text = str(c.get("content", "")).lower()
-                if (d_id == "VBHN_18_2026" and a_num == "168") or (d_id == "VBHN_58_2025" and a_num in ["2", "21"]) or ("đóng bảo hiểm" in c_text and "01 tháng" in c_text):
+                if (d_id == "VBHN_18_2026" and a_num == "168") or (d_id == "VBHN_58_2025" and a_num in ["2", "13"]) or ("đóng bảo hiểm" in c_text and "01 tháng" in c_text):
                     has_mand_ins = True
                     if i_id:
                         mand_ins_issue_id = i_id
@@ -431,7 +570,7 @@ class ContextBuilder:
                 ]
                 seen_cids.discard("VBHN_18_2026#d168-k3")
 
-                mand_cids = ["VBHN_18_2026#d168-k1", "VBHN_58_2025#d2-k1-a", "VBHN_58_2025#d21", "ND_283_2026#d44-k3"]
+                mand_cids = ["VBHN_18_2026#d168-k1", "VBHN_58_2025#d2-k1-a", "VBHN_58_2025#d13-k1", "VBHN_58_2025#d13-k4", "ND_283_2026#d44-k3"]
                 canonical_mand_chunks = []
                 for cid in mand_cids:
                     existing = next((sc[0] for sc in selected_chunks if sc[0].get("chunk_id") == cid), None)
@@ -485,8 +624,26 @@ class ContextBuilder:
             wage_schedule_iid = None
             delayed_wage_iid = None
             complaint_iid = None
+            query_mentions_wage_timing = (not query_lc) or any(
+                k in query_lc
+                for k in [
+                    "kỳ hạn trả lương",
+                    "trả gộp",
+                    "chậm trả lương",
+                    "chậm lương",
+                    "trả lương chậm",
+                    "trả lương trễ",
+                    "nợ lương",
+                    "quỵt lương",
+                    "tạm ứng lương",
+                    "khiếu nại",
+                    "tạm ngừng làm việc",
+                ]
+            )
 
             for c, i_id in selected_chunks:
+                if not query_mentions_wage_timing:
+                    break
                 c_text = str(c.get("content", "")).lower()
                 meta = c.get("metadata") or c
                 d_id = str(meta.get("doc_id", ""))
@@ -576,7 +733,7 @@ class ContextBuilder:
                 a_num = str(meta.get("article_number", ""))
                 cl_num = str(meta.get("clause_number", ""))
                 c_text = str(c.get("content", "")).lower()
-                if d_id == "VBHN_18_2026" and a_num == "13" and cl_num == "2":
+                if d_id == "VBHN_18_2026" and a_num == "13" and cl_num == "2" and allows_contract_bridge(i_id):
                     contract_timing_raw_owner = i_id
                     contract_timing_owner = i_id or "statutory_bridge"
                     break
@@ -672,6 +829,7 @@ class ContextBuilder:
                     not contract_timing_owner
                     and ("thỏa thuận bằng tên gọi khác" in c_text or "được coi là hợp đồng lao động" in c_text or (d_id == "VBHN_18_2026" and a_num == "13"))
                     and not de_facto_contract_iid
+                    and allows_contract_bridge(i_id)
                 ):
                     de_facto_contract_iid = i_id or "statutory_bridge"
                 if ("giữ bản chính giấy tờ tùy thân" in c_text or "giấy tờ tùy thân" in c_text or (d_id == "VBHN_18_2026" and a_num == "17") or (d_id == "ND_283_2026" and a_num == "15")) and not prohibited_id_iid:
@@ -798,8 +956,8 @@ class ContextBuilder:
                 mw_cids = [
                     "VBHN_18_2026#d35-k2-a",
                     "VBHN_18_2026#d29-k1",
-                    "VBHN_18_2026#d40-k1",
                     "VBHN_18_2026#d40-k2",
+                    "VBHN_18_2026#d40-k1",
                 ]
                 # Filter out noisy chunks for this issue (especially false 30-day notice d35-k1-b or employer exit d36/d41) and deduplicate mw_cids
                 selected_chunks = [
@@ -818,26 +976,421 @@ class ContextBuilder:
                         seen_cids.add(cid)
                 selected_chunks = canonical_mw_chunks + selected_chunks
 
-        # 2z. Statutory constraint engine: protective / precondition provisions
-        # go first (after topic bridges, which may rebuild an issue's pool).
+            # 2n. Minimum Wage Statutory Table Bridge (ND_293_2025#d3-k1)
+            # Whenever an ND_293_2025 chunk (including locality appendix chunks with Điều None)
+            # is selected or the query asks about regional minimum wage, always attach
+            # ND_293_2025#d3-k1 so the model never sees only locality names and invents rates.
+            has_nd293_chunk = any(
+                str((c.get("metadata") or c).get("doc_id", "")) == "ND_293_2025"
+                or str(c.get("chunk_id") or "").startswith("ND_293_2025")
+                for c, _ in selected_chunks
+            )
+            asks_min_wage = bool(query_lc) and any(
+                k in query_lc
+                for k in [
+                    "lương tối thiểu",
+                    "mức lương tối thiểu",
+                    "tối thiểu vùng",
+                    "vùng i",
+                    "vùng ii",
+                    "vùng iii",
+                    "vùng iv",
+                    "vùng 1",
+                    "vùng 2",
+                    "vùng 3",
+                    "vùng 4",
+                ]
+            )
+            if has_nd293_chunk or asks_min_wage:
+                mw_table_owner = next(
+                    (
+                        i_id
+                        for c, i_id in selected_chunks
+                        if str((c.get("metadata") or c).get("doc_id", "")) == "ND_293_2025" and i_id
+                    ),
+                    None,
+                )
+                if asks_min_wage and "thuê lại lao động" not in query_lc:
+                    selected_chunks = [
+                        (c, i_id)
+                        for c, i_id in selected_chunks
+                        if not str(c.get("chunk_id") or "").startswith("VBHN_18_2026#d56")
+                    ]
+                if not any(c.get("chunk_id") == "ND_293_2025#d3-k1" for c, _ in selected_chunks):
+                    d3_k1 = self._get_chunk_by_id("ND_293_2025#d3-k1")
+                    if d3_k1:
+                        selected_chunks.insert(0, (d3_k1, mw_table_owner))
+                        seen_cids.add("ND_293_2025#d3-k1")
+
+            # 2o. Early Return from Maternity Leave Bridge (BLLĐ Điều 139k4 + Luật BHXH Điều 53k1)
+            return_timing = maternity_return_timing(query_lc)
+            has_d139_k4 = any(c.get("chunk_id") == "VBHN_18_2026#d139-k4" for c, _ in selected_chunks)
+            if return_timing == "early" or (has_d139_k4 and return_timing != "after"):
+                em_owner = next(
+                    (i_id for c, i_id in selected_chunks if c.get("chunk_id") == "VBHN_18_2026#d139-k4" and i_id),
+                    None,
+                )
+                early_mat_cids = ["VBHN_18_2026#d139-k4", "VBHN_58_2025#d53-k1"]
+                if "dưỡng sức" in query_lc:
+                    early_mat_cids.append("VBHN_58_2025#d63-k1")
+                front_em = []
+                for cid in early_mat_cids:
+                    if not any(c.get("chunk_id") == cid for c, _ in selected_chunks):
+                        b_chk = self._get_chunk_by_id(cid)
+                        if b_chk:
+                            front_em.append((b_chk, em_owner))
+                            seen_cids.add(cid)
+                if front_em:
+                    selected_chunks = front_em + selected_chunks
+
+            # 2p. Domestic Workers Bridge (BLLĐ Điều 162–164 + NĐ 145 Điều 89)
+            asks_domestic = bool(query_lc) and any(
+                k in query_lc for k in ["giúp việc gia đình", "lao động giúp việc", "người giúp việc"]
+            )
+            if asks_domestic:
+                dom_cids = ["VBHN_18_2026#d162-k1", "VBHN_18_2026#d162-k2", "VBHN_18_2026#d162-k3"]
+                if any(k in query_lc for k in ["nghỉ việc", "chấm dứt", "báo trước", "thôi việc", "đuổi", "sa thải"]):
+                    dom_cids.extend(["ND_145_2020#d89-k2", "ND_145_2020#d89-k4"])
+                if any(k in query_lc for k in ["bảo hiểm", "bhxh", "bhyt", "tiền lương", "ăn ở"]):
+                    dom_cids.extend(["VBHN_18_2026#d163-k1", "VBHN_18_2026#d163-k2", "VBHN_18_2026#d164-k1"])
+                front_dom = []
+                for cid in dom_cids:
+                    if not any(c.get("chunk_id") == cid for c, _ in selected_chunks):
+                        b_chk = self._get_chunk_by_id(cid)
+                        if b_chk:
+                            front_dom.append((b_chk, None))
+                            seen_cids.add(cid)
+                if front_dom:
+                    selected_chunks = front_dom + selected_chunks
+
+            # 2q. Elderly Workers Contract Renewal Bridge (BLLĐ Điều 148–149 + Điều 20k2c)
+            asks_elderly = bool(query_lc) and (
+                "người lao động cao tuổi" in query_lc
+                or "lao động cao tuổi" in query_lc
+                or (
+                    any(k in query_lc for k in ["đủ tuổi nghỉ hưu", "hưởng lương hưu", "nghỉ hưu", "62 tuổi", "60 tuổi", "63 tuổi", "65 tuổi"])
+                    and any(k in query_lc for k in ["ký hợp đồng", "giao kết hợp đồng", "ký tiếp", "mấy lần", "nhiều lần"])
+                )
+            )
+            if asks_elderly:
+                eld_cids = ["VBHN_18_2026#d149-k1", "VBHN_18_2026#d148-k1", "VBHN_18_2026#d148-k3", "VBHN_18_2026#d20-k2-c"]
+                front_eld = []
+                for cid in eld_cids:
+                    if not any(c.get("chunk_id") == cid for c, _ in selected_chunks):
+                        b_chk = self._get_chunk_by_id(cid)
+                        if b_chk:
+                            front_eld.append((b_chk, None))
+                            seen_cids.add(cid)
+                if front_eld:
+                    selected_chunks = front_eld + selected_chunks
+
+            # 2r. Emergency Overtime & Safety Refusal Bridge (BLLĐ Điều 108 + Điều 5k1d + Điều 137k1)
+            asks_emergency_ot = bool(query_lc) and (
+                any(k in query_lc for k in ["làm thêm", "tăng ca"])
+                and any(
+                    k in query_lc
+                    for k in [
+                        "trường hợp đặc biệt",
+                        "khẩn cấp",
+                        "thiên tai",
+                        "hỏa hoạn",
+                        "địch họa",
+                        "dịch bệnh",
+                        "sự cố",
+                        "an ninh quốc phòng",
+                        "quốc phòng",
+                        "vào bất kỳ ngày nào",
+                        "không được từ chối",
+                        "điều 108",
+                    ]
+                )
+            )
+            if asks_emergency_ot:
+                em_ot_cids = ["VBHN_18_2026#d108", "VBHN_18_2026#d108-k1", "VBHN_18_2026#d108-k2", "VBHN_18_2026#d5-k1-d"]
+                if any(k in query_lc for k in ["mang thai", "có thai", "nuôi con", "lao động nữ"]):
+                    em_ot_cids.extend(["VBHN_18_2026#d137-k1", "VBHN_18_2026#d137-k1-a", "VBHN_18_2026#d137-k1-b"])
+                    if any(k in query_lc for k in ["kỷ luật", "sa thải"]):
+                        em_ot_cids.extend(["VBHN_18_2026#d122-k4", "VBHN_18_2026#d122-k4-d"])
+                if any(
+                    k in query_lc
+                    for k in ["nguy cơ", "đe dọa", "tính mạng", "sức khỏe", "nguy hiểm", "an toàn", "tai nạn", "sập"]
+                ):
+                    em_ot_cids.append("L_84_2015#d6-k1-đ")
+                front_em_ot = []
+                for cid in em_ot_cids:
+                    if not any(c.get("chunk_id") == cid for c, _ in selected_chunks):
+                        b_chk = self._get_chunk_by_id(cid)
+                        if b_chk:
+                            front_em_ot.append((b_chk, None))
+                            seen_cids.add(cid)
+                if front_em_ot:
+                    selected_chunks = front_em_ot + selected_chunks
+
+            # 2t. Wage-Fining / Docking Pay for Discipline Bridge (BLLĐ Điều 127k2 + Điều 102k1 + Điều 124)
+            asks_wage_fine = bool(query_lc) and (
+                (
+                    any(k in query_lc for k in ["trừ", "cắt", "khấu trừ", "phạt"])
+                    and any(k in query_lc for k in ["lương", "bảng lương", "tiền phạt"])
+                    and any(k in query_lc for k in ["đi trễ", "đi muộn", "về sớm", "vi phạm", "nội quy", "kỷ luật", "tiền phạt", "phạt tiền", "cắt lương"])
+                )
+                or any(k in query_lc for k in ["phạt tiền thay", "cắt lương thay", "trừ lương phạt"])
+            )
+            if asks_wage_fine:
+                wf_disc_owner = next(
+                    (
+                        i_id for c, i_id in selected_chunks
+                        if i_id and str((c.get("metadata") or c).get("article_number", "")) in {"124", "127"}
+                    ),
+                    None,
+                )
+                wf_dmg_owner = next(
+                    (
+                        i_id for c, i_id in selected_chunks
+                        if i_id and str((c.get("metadata") or c).get("article_number", "")) in {"102", "129"}
+                    ),
+                    wf_disc_owner,
+                )
+                has_damage_mention = any(
+                    k in query_lc for k in ["hư hỏng", "rơi hỏng", "làm hỏng", "làm mất", "dụng cụ", "thiết bị", "tài sản", "thiệt hại"]
+                )
+                # If query is about lateness/disciplinary fining and does NOT mention equipment/property damage, demote noisy Điều 129
+                if not has_damage_mention:
+                    selected_chunks = [
+                        (c, i_id) for c, i_id in selected_chunks
+                        if not str(c.get("chunk_id") or "").startswith("VBHN_18_2026#d129")
+                    ]
+                wf_pairs: List[Tuple[str, Optional[str]]] = [
+                    ("VBHN_18_2026#d127-k2", wf_disc_owner),
+                    ("VBHN_18_2026#d102-k1", wf_dmg_owner),
+                    ("VBHN_18_2026#d102-k3", wf_dmg_owner),
+                ]
+                if has_damage_mention:
+                    from rag.statutory_lookup import material_liability_clause
+                    liability = material_liability_clause(query)
+                    wf_pairs.extend([
+                        (liability or "VBHN_18_2026#d129-k1", wf_dmg_owner),
+                        ("VBHN_18_2026#d129-k3", wf_dmg_owner),
+                    ])
+                front_wf = []
+                for cid, owner_id in wf_pairs:
+                    if not any(c.get("chunk_id") == cid for c, _ in selected_chunks):
+                        b_chk = self._get_chunk_by_id(cid)
+                        if b_chk:
+                            front_wf.append((b_chk, owner_id))
+                            seen_cids.add(cid)
+                if front_wf:
+                    selected_chunks = front_wf + selected_chunks
+
+            # 2u. Post-Termination Settlement & SI Confirmation Bridge (BLLĐ Điều 48k1 + Điều 48k3)
+            # Only run here for single-issue queries or when an issue already retrieved Điều 48;
+            # on multi-issue queries without Điều 48 yet, StatutoryConstraintEngine.plan assigns
+            # TERMINATION_SETTLEMENT to the exact post-termination issue_id via issue_texts.
+            asks_post_term = bool(query_lc) and any(
+                k in query_lc
+                for k in [
+                    "xác nhận thời gian đóng",
+                    "chốt sổ",
+                    "trả sổ",
+                    "trả lại giấy tờ",
+                    "trả lại bản chính giấy tờ",
+                    "trả lại bằng",
+                ]
+            )
+            if asks_post_term:
+                pt_owner = next(
+                    (
+                        i_id for c, i_id in selected_chunks
+                        if i_id and str((c.get("metadata") or c).get("article_number", "")) == "48"
+                    ),
+                    None,
+                )
+                if pt_owner is not None or not multi_issue_candidates or len(multi_issue_candidates) <= 1:
+                    for cid_pt in ["VBHN_18_2026#d48-k1", "VBHN_18_2026#d48-k3"]:
+                        if not any(c.get("chunk_id") == cid_pt for c, _ in selected_chunks):
+                            b_chk = self._get_chunk_by_id(cid_pt)
+                            if b_chk:
+                                selected_chunks.append((b_chk, pt_owner))
+                                seen_cids.add(cid_pt)
+
+            # 2x. Employer Unilateral Termination During Sickness / Accident Treatment Bridge (BLLĐ Điều 36k1b + Điều 37k1)
+            asks_sick_emp_term = bool(query_lc) and (
+                any(k in query_lc for k in ["ốm đau", "tai nạn", "điều trị"])
+                and any(k in query_lc for k in ["đơn phương chấm dứt", "cho nghỉ việc", "sa thải"])
+                and any(k in query_lc for k in ["người sử dụng lao động", "doanh nghiệp", "công ty"])
+            )
+            if asks_sick_emp_term:
+                sick_owner = next(
+                    (
+                        i_id for c, i_id in selected_chunks
+                        if i_id and str((c.get("metadata") or c).get("article_number", "")) in {"36", "37"}
+                    ),
+                    None,
+                )
+                # Demote employee-side Điều 35 when the question strictly asks employer unilateral right
+                if not any(k in query_lc for k in ["người lao động có quyền đơn phương", "tôi xin nghỉ", "người lao động nghỉ việc"]):
+                    selected_chunks = [
+                        (c, i_id) for c, i_id in selected_chunks
+                        if not str(c.get("chunk_id") or "").startswith("VBHN_18_2026#d35")
+                    ]
+                front_sick = []
+                for cid_sk in ["VBHN_18_2026#d36-k1-b", "VBHN_18_2026#d36-k1", "VBHN_18_2026#d37-k1"]:
+                    if not any(c.get("chunk_id") == cid_sk for c, _ in selected_chunks):
+                        sk_chk = self._get_chunk_by_id(cid_sk)
+                        if sk_chk:
+                            front_sick.append((sk_chk, sick_owner))
+                            seen_cids.add(cid_sk)
+                if front_sick:
+                    selected_chunks = front_sick + selected_chunks
+
+            # 2v. General Intra-Document Verbatim Cross-Reference Expansion
+            # When query is present and a primary substantive clause explicitly delegates to
+            # specific points of the same article ("điểm d và điểm e khoản 1 Điều này") or specific
+            # clauses of the same statute ("khoản 1 Điều 149, khoản 2 Điều 151 và khoản 4 Điều 177 của Bộ luật này"),
+            # attach those referenced chunks so the model reads verbatim rules instead of guessing.
+            if bool(query_lc):
+                _xref_skip_docs = {"ND_283_2026", "ND_12_2022"}
+                _same_art_re = re.compile(
+                    r"(?:các\s+)?điểm\s+([a-zđ]\d*(?:\s*(?:,|và|hoặc)\s*(?:điểm\s+)?[a-zđ]\d*)*)\s+"
+                    r"khoản\s+(\d+[a-zđ]?)\s+điều\s+này",
+                    re.IGNORECASE,
+                )
+                _same_doc_span_re = re.compile(
+                    r"((?:(?:điểm\s+[a-zđ]\d*\s+)?khoản\s+\d+[a-zđ]?\s+điều\s+\d+[a-zđ]?(?:\s*(?:,|và|hoặc)\s*)?)+)\s*"
+                    r"của\s+(?:bộ\s+luật|luật|nghị\s+định)\s+này",
+                    re.IGNORECASE,
+                )
+                _item_re = re.compile(
+                    r"(?:điểm\s+([a-zđ]\d*)\s+)?khoản\s+(\d+[a-zđ]?)\s+điều\s+(\d+[a-zđ]?)",
+                    re.IGNORECASE,
+                )
+                _bare_art_re = re.compile(
+                    r"điều\s+(\d+[a-zđ]?)\s+của\s+(?:bộ\s+luật|luật|nghị\s+định)\s+này",
+                    re.IGNORECASE,
+                )
+                xref_added: List[Tuple[Dict[str, Any], Optional[str]]] = []
+                for base_chk, base_iid in list(selected_chunks[:6]):
+                    if len(xref_added) >= 5:
+                        break
+                    b_meta = base_chk.get("metadata") or base_chk
+                    b_doc = str(b_meta.get("doc_id") or "")
+                    b_art = str(b_meta.get("article_number") or "")
+                    b_txt = str(base_chk.get("content") or "")
+                    if not b_doc or not b_art or b_doc in _xref_skip_docs or not b_txt:
+                        continue
+                    for sam in _same_art_re.finditer(b_txt):
+                        cleaned = re.sub(r"\b(?:điểm|và|hoặc|các)\b", " ", sam.group(1), flags=re.I)
+                        pts = [p.lower() for p in re.findall(r"[a-zđ]\d*", cleaned, flags=re.I)]
+                        ref_cl = sam.group(2).lower()
+                        if 1 <= len(pts) <= 3:
+                            for pt_tok in pts:
+                                target_cid = f"{b_doc}#d{b_art}-k{ref_cl}-{pt_tok}"
+                                if target_cid not in seen_cids and not any(c.get("chunk_id") == target_cid for c, _ in selected_chunks):
+                                    t_chk = self._get_chunk_by_id(target_cid)
+                                    if t_chk and len(xref_added) < 5:
+                                        xref_added.append((t_chk, base_iid))
+                                        seen_cids.add(target_cid)
+                                        for bam in _bare_art_re.finditer(str(t_chk.get("content") or "")):
+                                            sub_cid = f"{b_doc}#d{bam.group(1).lower()}"
+                                            sub_chk = self._get_chunk_by_id(sub_cid) or self._get_chunk_by_id(f"{sub_cid}-k1")
+                                            if sub_chk and sub_chk["chunk_id"] not in seen_cids and len(xref_added) < 5:
+                                                xref_added.append((sub_chk, base_iid))
+                                                seen_cids.add(sub_chk["chunk_id"])
+                    for sdm in _same_doc_span_re.finditer(b_txt):
+                        items = list(_item_re.finditer(sdm.group(1)))
+                        if 1 <= len(items) <= 4:
+                            for it in items:
+                                r_pt = (it.group(1) or "").lower()
+                                r_cl = it.group(2).lower()
+                                r_art = it.group(3).lower()
+                                target_cid = f"{b_doc}#d{r_art}-k{r_cl}" + (f"-{r_pt}" if r_pt else "")
+                                if target_cid not in seen_cids and not any(c.get("chunk_id") == target_cid for c, _ in selected_chunks):
+                                    t_chk = self._get_chunk_by_id(target_cid)
+                                    if t_chk and len(xref_added) < 5:
+                                        xref_added.append((t_chk, base_iid))
+                                        seen_cids.add(target_cid)
+                if xref_added:
+                    selected_chunks = selected_chunks[:4] + xref_added + selected_chunks[4:]
+
+            # 2w. Short-Term Contract (< 01 Month) Probation Prohibition Bridge (BLLĐ Điều 24k3 + Điều 24k1)
+            if bool(query_lc) and "thử việc" in query_lc:
+                from rag.probation_facts import is_contract_under_one_month
+
+                if is_contract_under_one_month(query or ""):
+                    front_short_prob = []
+                    for cid_sp in ["VBHN_18_2026#d24-k3", "VBHN_18_2026#d24-k1"]:
+                        if not any(c.get("chunk_id") == cid_sp for c, _ in selected_chunks):
+                            sp_chk = self._get_chunk_by_id(cid_sp)
+                            if sp_chk:
+                                front_short_prob.append((sp_chk, None))
+                                seen_cids.add(cid_sp)
+                    if front_short_prob:
+                        selected_chunks = front_short_prob + selected_chunks
+
+            # 2s. Part-Time Union Officer Automatic Contract Extension Bridge (BLLĐ Điều 177k4 + Điều 34k1)
+            asks_union_ext = bool(query_lc) and (
+                any(
+                    k in query_lc
+                    for k in [
+                        "cán bộ công đoàn",
+                        "ban chấp hành công đoàn",
+                        "công đoàn không chuyên trách",
+                        "chủ tịch công đoàn",
+                        "phó chủ tịch công đoàn",
+                        "ban lãnh đạo của tổ chức đại diện",
+                        "tổ chức đại diện người lao động",
+                    ]
+                )
+                and any(k in query_lc for k in ["hết hạn hợp đồng", "gia hạn", "chấm dứt", "nhiệm kỳ"])
+            )
+            if asks_union_ext:
+                front_union = []
+                for cid_u in ["VBHN_18_2026#d177-k4", "VBHN_18_2026#d20-k2-c", "VBHN_18_2026#d34-k1"]:
+                    if not any(c.get("chunk_id") == cid_u for c, _ in selected_chunks):
+                        u_chk = self._get_chunk_by_id(cid_u)
+                        if u_chk:
+                            front_union.append((u_chk, None))
+                            seen_cids.add(cid_u)
+                if front_union:
+                    selected_chunks = front_union + selected_chunks
+
+        # 2z. Statutory constraint engine: protective / precondition provisions.
+        # When selected_chunks is empty (e.g. constraint-only planning), all priority_chunk_ids
+        # are placed directly. When selected_chunks already has primary EvidenceSelector
+        # winners, preserve primary winners at the front so constraint injections NEVER
+        # evict primary selected evidence under max_context_chars!
         if priority_chunk_ids:
             existing_owner: Dict[str, Optional[str]] = {}
             for c, i_id in selected_chunks:
                 existing_owner.setdefault(str(c.get("chunk_id") or ""), i_id)
-            front: List[Tuple[Dict[str, Any], Optional[str]]] = []
-            front_ids: Set[str] = set()
+            injected: List[Tuple[Dict[str, Any], Optional[str]]] = []
+            injected_ids: Set[str] = set()
             for cid, owner in priority_chunk_ids:
-                if cid in front_ids:
+                if cid in injected_ids:
                     continue
                 chk = next((c for c, _ in selected_chunks if c.get("chunk_id") == cid), None) or self._get_chunk_by_id(cid)
                 if not chk:
                     continue
                 if multi_issue_candidates and cid in existing_owner and existing_owner[cid] not in (None, "statutory_bridge"):
                     owner = existing_owner[cid]
-                front.append((chk, owner))
-                front_ids.add(cid)
+                injected.append((chk, owner))
+                injected_ids.add(cid)
                 seen_cids.add(cid)
-            selected_chunks = front + [item for item in selected_chunks if str(item[0].get("chunk_id") or "") not in front_ids]
+
+            if not selected_chunks or multi_issue_candidates:
+                selected_chunks = injected + [
+                    item for item in selected_chunks if str(item[0].get("chunk_id") or "") not in injected_ids
+                ]
+            else:
+                # Single-issue with primary winners: keep primary winners first (up to 4),
+                # then attach constraint safeguard chunks, then remaining tail chunks.
+                primary_head = selected_chunks[:4]
+                primary_head_ids = {str(item[0].get("chunk_id") or "") for item in primary_head}
+                new_injected = [item for item in injected if str(item[0].get("chunk_id") or "") not in primary_head_ids]
+                tail_rest = [
+                    item for item in selected_chunks[4:]
+                    if str(item[0].get("chunk_id") or "") not in injected_ids
+                ]
+                selected_chunks = primary_head + new_injected + tail_rest
 
         # Fair-share ordering: put the first block of every issue before any
         # issue receives its second block. This prevents the final issue in a
@@ -863,7 +1416,8 @@ class ContextBuilder:
 
         # Never expose the repealed 12/2022 sanction schedule as present law.
         # Explicit historical lookups may opt in from the chain.
-        if not allow_repealed:
+        event_time = query_event_time(query)
+        if not allow_repealed and not event_time.explicit:
             selected_chunks = [
                 item for item in selected_chunks
                 if (item[0].get("metadata") or item[0]).get("doc_id") != "ND_12_2022"
@@ -881,9 +1435,19 @@ class ContextBuilder:
             "TUYỆT ĐỐI KHÔNG TỰ VIẾT LẠI MÃ CHUNK HAY TỰ CHẾ MÃ KHÁC.\n\n"
         )
         current_chars = len(preamble)
+        emitted_ids: Set[str] = set()
 
         for chk, issue_id in selected_chunks:
-            block = self._create_compact_evidence_block(chk, len(evidence_blocks) + 1, issue_id)
+            # Validate the canonical record, not stale index metadata, after
+            # every anchor/sibling/graph bridge has been added.
+            if require_corpus_match and chk.get("chunk_id") not in corpus_by_id:
+                continue
+            canonical = resolve_source_version(chk, event_time, self._get_chunk_by_id)
+            if canonical is None or canonical["chunk_id"] in emitted_ids:
+                continue
+            block = self._create_compact_evidence_block(canonical, len(evidence_blocks) + 1, issue_id, event_time)
+            if not block.content or block.content.rstrip().endswith(":"):
+                continue
             block_text = block.format_for_llm()
 
             # Check character budget (allow at least 2 blocks even if long, ensure strict max_context_chars limit)
@@ -891,11 +1455,15 @@ class ContextBuilder:
                 break
 
             evidence_blocks.append(block)
+            emitted_ids.add(block.chunk_id)
             available_ids.add(block.chunk_id)
             registry[block.chunk_id] = {
+                **{key: value for key, value in (canonical.get("metadata") or canonical).items()
+                   if key in {"effective_from", "effective_to", "provision_effective_from", "provision_effective_to",
+                              "provision_status", "temporal_verified", "issued_date", "domain", "scope_tier", "needs_review"}},
                 "chunk_id": block.chunk_id,
                 "evidence_id": block.evidence_id,
-                "doc_id": (chk.get("metadata") or chk).get("doc_id", block.document_no),
+                "doc_id": (canonical.get("metadata") or canonical).get("doc_id", block.document_no),
                 "document_no": block.document_no,
                 "document_title": block.document_title,
                 "article_number": block.article_number,
@@ -905,22 +1473,22 @@ class ContextBuilder:
                 "source_url": block.source_url,
                 "page_number": block.page_number,
                 "issue_id": issue_id,
-                "status": (chk.get("metadata") or chk).get("status", "CURRENT"),
+                "status": (canonical.get("metadata") or canonical).get("status", "UNKNOWN"),
                 "rule_type": (chk.get("metadata") or chk).get("rule_type", "GENERAL_RULE"),
                 "evidence_roles": (chk.get("metadata") or chk).get("evidence_roles", []),
-                "official_source": (chk.get("metadata") or chk).get("official_source", ""),
+                "official_source": (canonical.get("metadata") or canonical).get("official_source", ""),
                 "content": block.content,
             }
 
             # If block has a parent clause chunk, also register parent in available_ids and registry
-            meta = chk.get("metadata") or chk
+            meta = canonical.get("metadata") or canonical
             doc_id = meta.get("doc_id")
             art_num = meta.get("article_number")
             cl_num = meta.get("clause_number")
             pt = meta.get("point")
             if pt and cl_num and art_num and doc_id:
                 parent_chunk = self._get_clause_parent(doc_id, str(art_num), str(cl_num))
-                if parent_chunk:
+                if parent_chunk and assess_source(parent_chunk, event_time)[0]:
                     pid = parent_chunk.get("chunk_id", "")
                     if pid and pid not in available_ids and len(available_ids) < self.max_chunks:
                         available_ids.add(pid)

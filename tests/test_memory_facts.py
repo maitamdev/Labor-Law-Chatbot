@@ -19,7 +19,7 @@ def test_contract_term_survives_history_window():
 
 def test_internal_codes_are_not_shown_to_llm():
     memory = ConversationMemory()
-    memory.add_turn("Em là kỹ sư, công ty bảo thử việc trước khi ký", "OK")
+    memory.add_turn("Công việc kỹ sư của em yêu cầu đại học, công ty bảo thử việc trước khi ký", "OK")
     summary = memory.get_history_summary()
     assert "Trình độ / chức danh: cao đẳng trở lên" in summary
     assert "PROBATION" not in summary

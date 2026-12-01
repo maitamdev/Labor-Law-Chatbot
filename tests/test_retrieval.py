@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from rag.bm25_retriever import BM25Retriever, tokenize_legal_vietnamese
 from rag.embeddings import (
     DEFAULT_EMBEDDING_DIM,
@@ -51,6 +53,7 @@ class DummyDenseRetriever:
         ][:top_k]
 
 
+@pytest.mark.local_data
 def test_corpus_fingerprint_deterministic():
     """Verifies SHA256 fingerprinting is deterministic and sensitive to model/config changes."""
     fp1 = compute_corpus_fingerprint(CORPUS_PATH, model_name=DEFAULT_MODEL_NAME)
@@ -116,6 +119,7 @@ def test_bm25_tokenize_preserves_legal_entities():
     assert "150%" in tokens
 
 
+@pytest.mark.local_data
 def test_bm25_indexing_and_persistence():
     """Verifies BM25 index loads, retrieves valid chunks, and matches expected legal articles."""
     retriever = BM25Retriever()
@@ -132,6 +136,7 @@ def test_bm25_indexing_and_persistence():
     assert any(str(r["metadata"].get("article_number")) == "25" for r in res_art)
 
 
+@pytest.mark.local_data
 def test_bm25_top_k_monotonicity():
     """Verifies top-k retrieval returns descending scores."""
     retriever = BM25Retriever()
@@ -141,6 +146,7 @@ def test_bm25_top_k_monotonicity():
     assert scores == sorted(scores, reverse=True), "BM25 scores must be in descending order"
 
 
+@pytest.mark.local_data
 def test_embedding_dimension():
     """Verifies dense embedding model produces exactly 1024-dimensional vectors."""
     embeddings = LocalBGEEmbeddings()
@@ -216,8 +222,28 @@ def test_metadata_roundtrip_cleaning():
     assert cleaned["clause_number"] == "1"
     assert cleaned["point"] == ""  # None cleanly converted to empty string
     assert cleaned["source_page_start"] == 12
+    assert cleaned["source_role"] == "FRAMEWORK_LAW"
 
 
+def test_dense_results_restore_document_roles_for_old_vectors_without_mutating_metadata():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from rag.vectorstore import LegalVectorStore
+
+    old = {"doc_id": "ND_283_2026", "content": "Văn bản xử phạt"}
+    unknown = {"doc_id": "unknown", "content": "Tài liệu khác"}
+    collection = Mock()
+    collection.count.return_value = 2
+    collection.query.return_value = {"ids": [["ND_283_2026#d23", "unknown#d1"]], "distances": [[0.1, 0.2]],
+                                     "documents": [["a", "b"]], "metadatas": [[old, unknown]]}
+    store = SimpleNamespace(get_collection=lambda: collection, embedding_model=Mock())
+    rows = LegalVectorStore.query(store, "Công ty có được trả lương muộn không?")
+    assert rows[0]["metadata"]["source_role"] == "SANCTION_SOURCE"
+    assert "source_role" not in old and "source_role" not in rows[1]["metadata"]
+
+
+@pytest.mark.local_data
 def test_gold_dataset_integrity():
     """Verifies gold evaluation dataset meets or exceeds all Phase 4 specifications."""
     assert GOLD_PATH.exists(), f"Gold dataset missing at {GOLD_PATH}"

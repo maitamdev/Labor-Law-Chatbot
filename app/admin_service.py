@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import re
 import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit
+from datetime import datetime, timezone
 
 from app.accounts import AccountError
+from app.uploads import UploadError, decode_upload
+from config.citation_sources import official_url
+from config.settings import VIETNAM_TIME
 
 _ADMIN_EXECUTOR = ThreadPoolExecutor(max_workers=10, thread_name_prefix="vietlabor-admin")
 
-VIETNAM_TIME = timezone(timedelta(hours=7))
 AUDIT_LABELS = {
     "administrator.bootstrap": "Thiết lập quản trị viên",
     "administrator.invite": "Gửi lời mời admin",
@@ -105,21 +105,21 @@ def safe_id(value):
 
 
 def official_source(value):
-    parsed = urlsplit(str(value).strip())
-    host = (parsed.hostname or "").lower()
-    if (
-        parsed.scheme != "https"
-        or parsed.username
-        or parsed.password
-        or not (host.endswith(".gov.vn") or host == "gov.vn" or host == "chinhphu.vn" or host.endswith(".chinhphu.vn"))
-    ):
-        raise AccountError("Cần đường dẫn HTTPS đến nguồn chính thức thuộc gov.vn hoặc chinhphu.vn.")
-    return str(value).strip()[:1500]
+    url = official_url(value)
+    if not url:
+        raise AccountError("Cần đường dẫn HTTPS hợp lệ đến nguồn văn bản chính thức.")
+    return url
 
 
 class AdminService:
     def __init__(self, accounts):
         self.accounts = accounts
+
+    def clear_answer_cache(self):
+        self.accounts.require_admin()
+        from app import answer_cache
+
+        answer_cache.clear()
 
     def load(self, view, *, preload_all=False):
         self.accounts.require_admin()
@@ -140,17 +140,14 @@ class AdminService:
                 if table in select_columns:
                     kw["select"] = select_columns[table]
                 futures[table] = _ADMIN_EXECUTOR.submit(self.accounts.rows, table, **kw)
-            inv_future = _ADMIN_EXECUTOR.submit(
-                self.accounts.rows,
-                "admin_invitations",
-                select="id,email,created_at,expires_at,accepted_at,cancelled",
-                order="created_at.desc",
-            )
             my_fb_future = _ADMIN_EXECUTOR.submit(self.accounts.rpc, "my_feedback")
             data = {k: fut.result() for k, fut in futures.items()}
             if data["permissions"].get("manage_admins"):
                 try:
-                    data["admin_invitations"] = inv_future.result()
+                    data["admin_invitations"] = self.accounts.rows(
+                        "admin_invitations", select="id,email,created_at,expires_at,accepted_at,cancelled",
+                        order="created_at.desc,id.asc",
+                    )
                 except AccountError:
                     data["admin_invitations"] = []
             try:
@@ -186,9 +183,18 @@ class AdminService:
             if table in data:
                 continue
             data[table] = self.accounts.rows(
-                table, order="updated_at.desc" if table == "app_settings" else "created_at.desc",
+                table, order="updated_at.desc" if table == "app_settings" else "created_at.desc,id.asc",
+                **({"limit": 3} if table == "admin_audit" and view == "admin-dashboard" and not preload_all else {}),
                 **({"select": select_columns[table]} if table in select_columns else {}),
             )
+        if "stats" not in data:
+            if "feedback" in data:
+                data["pending_feedback"] = sum(row["status"] != "resolved" for row in data["feedback"])
+            else:
+                try:
+                    data["pending_feedback"] = self.accounts.pending_feedback_count()
+                except AccountError:
+                    pass  # A missing count must not hide the requested page.
         if (preload_all or view in {"admin-users", "admin-user-detail"}) and data["permissions"]["manage_admins"]:
             data["admin_invitations"] = self.accounts.rows(
                 "admin_invitations",
@@ -254,10 +260,10 @@ class AdminService:
                 raise AccountError("Ngày có hiệu lực không hợp lệ.") from None
         if fields.get("id"):
             doc_id = safe_id(fields["id"])
-            expected_updated_at = str(fields.get("updated_at", ""))
-            params = {"id": "eq." + doc_id}
-            if expected_updated_at:
-                params["updated_at"] = "eq." + expected_updated_at
+            expected_updated_at = fields.get("updated_at")
+            if not isinstance(expected_updated_at, str) or not expected_updated_at:
+                raise AccountError("Cần tải lại phiên bản văn bản trước khi lưu.")
+            params = {"id": "eq." + doc_id, "updated_at": "eq." + expected_updated_at}
             # Editing metadata invalidates prior approval. Re-review before publishing.
             updated = self.accounts.rest(
                 "PATCH",
@@ -272,9 +278,11 @@ class AdminService:
             if not upload:
                 raise AccountError("Vui lòng chọn tệp PDF văn bản.")
             try:
-                content = base64.b64decode(upload.get("data", ""), validate=True)
-            except (ValueError, TypeError):
-                raise AccountError("Tệp tải lên không hợp lệ.") from None
+                if not isinstance(upload, dict):
+                    raise UploadError("Tệp tải lên không hợp lệ.")
+                content = decode_upload(upload.get("data"), max_bytes=10 * 1024 * 1024)
+            except UploadError as exc:
+                raise AccountError(str(exc)) from None
             if not 1 <= len(content) <= 10 * 1024 * 1024 or not content.startswith(b"%PDF-"):
                 raise AccountError("Chỉ nhận PDF hợp lệ, tối đa 10 MB.")
             import fitz
@@ -329,7 +337,7 @@ class AdminService:
                 raise
         return doc_id
 
-    def approve_document(self, doc_id, confirmed):
+    def approve_document(self, doc_id, confirmed, expected_updated_at):
         self.accounts.require_admin()
         if confirmed is not True:
             raise AccountError("Bạn cần xác nhận đã kiểm tra nguồn, hiệu lực và nội dung văn bản.")
@@ -346,12 +354,14 @@ class AdminService:
         if not rows:
             raise AccountError("Không tìm thấy văn bản.")
         row = rows[0]
+        if not expected_updated_at or row["updated_at"] != expected_updated_at:
+            raise AccountError("Văn bản đã thay đổi. Tải lại và kiểm tra phiên bản mới trước khi duyệt.")
         official_source(row["source_url"])
         if row["validity"] not in {"CURRENT", "PARTIALLY_EFFECTIVE"} or not row.get("effective_from"):
             raise AccountError("Cần xác minh trạng thái và ngày có hiệu lực trước khi duyệt.")
         return self.accounts.rpc(
             "approve_legal_document",
-            {"target_document": doc_id, "expected_updated_at": row["updated_at"]},
+            {"target_document": doc_id, "expected_updated_at": expected_updated_at},
         )
 
     def cancel_invitation(self, invitation_id):

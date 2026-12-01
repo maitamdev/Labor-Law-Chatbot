@@ -6,6 +6,16 @@ Ensures responses are cleanly formatted into Markdown paragraphs, sections, and 
 from rag.output_validator import format_answer_markdown
 
 
+def test_bold_numbered_heading_keeps_its_text():
+    text = "**1. Điều cấm**\n\n**2. Mức xử phạt:**\n\nNội dung."
+    assert format_answer_markdown(text) == text
+
+
+def test_related_sentences_stay_inside_a_numbered_point():
+    text = "1. Công ty phải trả thêm hai tháng lương. Nếu công ty báo trước thiếu, phải trả tiền cho những ngày đó.\n\n2. Hai bên thỏa thuận."
+    assert format_answer_markdown(text) == text
+
+
 def test_format_answer_markdown_continuous_text():
     raw_wall_of_text = (
         "Hành vi từ chối làm việc của anh A là đúng pháp luật. Dựa vào Điều 36 Bộ luật Lao động 2019, "

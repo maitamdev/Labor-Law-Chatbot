@@ -16,6 +16,7 @@ from typing import Any, List, Optional, Union, cast
 import chromadb
 from chromadb.config import Settings
 
+from config.metadata_registry import VERIFIED_METADATA
 from config.settings import CHROMA_INDEX_DIR, PRODUCTION_CORPUS_PATH
 from rag.embeddings import (
     LocalBGEEmbeddings,
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_PERSIST_DIR = CHROMA_INDEX_DIR
 DEFAULT_COLLECTION_NAME = "vietlabor_chunks_v3"
 DEFAULT_CORPUS_PATH = PRODUCTION_CORPUS_PATH
+METADATA_SCHEMA_VERSION = 2
 
 
 def clean_metadata_for_chroma(chunk: dict[str, Any]) -> dict[str, Union[str, int, float, bool]]:
@@ -42,6 +44,7 @@ def clean_metadata_for_chroma(chunk: dict[str, Any]) -> dict[str, Union[str, int
         "doc_title": str(chunk.get("doc_title") or ""),
         "document_no": str(chunk.get("document_no") or ""),
         "document_type": str(chunk.get("document_type") or ""),
+        "source_role": str(chunk.get("source_role") or VERIFIED_METADATA.get(chunk.get("doc_id") or "", {}).get("source_role") or ""),
         "issuer": str(chunk.get("issuer") or ""),
         "part": str(chunk.get("part") or ""),
         "chapter": str(chunk.get("chapter") or ""),
@@ -56,7 +59,14 @@ def clean_metadata_for_chroma(chunk: dict[str, Any]) -> dict[str, Union[str, int
         "official_source": str(chunk.get("official_source") or ""),
         "signer": str(chunk.get("signer") or ""),
         "effective_from": str(chunk.get("effective_from") or ""),
-        "status": str(chunk.get("status") or "CURRENT"),
+        "effective_to": str(chunk.get("effective_to") or ""),
+        "issued_date": str(chunk.get("issued_date") or ""),
+        "provision_effective_from": str(chunk.get("provision_effective_from") or ""),
+        "provision_effective_to": str(chunk.get("provision_effective_to") or ""),
+        "provision_status": str(chunk.get("provision_status") or ""),
+        "temporal_verified": bool(chunk.get("temporal_verified", False)),
+        "needs_review": bool(chunk.get("needs_review", False)),
+        "status": str(chunk.get("status") or "UNKNOWN"),
         "scope_tier": str(chunk.get("scope_tier") or "core"),
         "domain": str(chunk.get("domain") or "CORE_LABOR"),
         "amends": str(chunk.get("amends") or ""),
@@ -167,6 +177,9 @@ class LegalVectorStore:
 
         meta = self.load_index_meta()
         if not meta:
+            return False
+        if meta.get("metadata_schema_version") != METADATA_SCHEMA_VERSION:
+            logger.info("Chroma metadata schema changed; refreshing statutory validity fields.")
             return False
 
         if meta.get("total_chunks") != expected:
@@ -332,6 +345,7 @@ class LegalVectorStore:
 
         # Save metadata
         meta = {
+            "metadata_schema_version": METADATA_SCHEMA_VERSION,
             "fingerprint": current_fp,
             "corpus_path": str(self.corpus_path),
             "collection_name": self.collection_name,
@@ -383,6 +397,12 @@ class LegalVectorStore:
 
         for chunk_id, dist, doc, meta in zip(ids, distances, documents, metadatas, strict=True):
             meta = meta or {}
+            if not meta.get("source_role"):
+                # Existing vectors predate this field. Recover the verified document role
+                # without re-embedding identical passages or inferring it from their title.
+                role = VERIFIED_METADATA.get(meta.get("doc_id") or chunk_id.partition("#")[0], {}).get("source_role")
+                if role:
+                    meta = {**meta, "source_role": role}
             # Chroma returns cosine distance d in [0, 2]. Cosine similarity is 1.0 - d
             sim_score = float(max(0.0, min(1.0, 1.0 - dist)))
             formatted_results.append({

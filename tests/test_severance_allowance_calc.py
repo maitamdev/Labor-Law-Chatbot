@@ -1,15 +1,30 @@
-"""
-Unit tests for severance allowance calculation (Article 46 BLLD 2019, Decree 145/2020).
-"""
-def calculate_severance_allowance(working_years: float, avg_salary_6m: float) -> float:
-    """Calculate severance pay: 0.5 month salary per eligible working year."""
-    if working_years < 1.0:
-        return 0.0
-    return working_years * 0.5 * avg_salary_6m
+"""Article 46 tenure qualification is distinct from time eligible for payment."""
+import pytest
 
-def test_severance_allowance_calculation():
-    # 3 years eligible, average 6 months salary = 10,000,000 VND
-    payout = calculate_severance_allowance(3.0, 10_000_000)
-    assert payout == 15_000_000
-    # Under 12 months = 0
-    assert calculate_severance_allowance(0.8, 10_000_000) == 0.0
+from rag.labor_calculations import calculate_severance_allowance
+from rag.legal_calculator import BenefitCalculator
+
+
+@pytest.mark.parametrize("worked,insured,paid,expected", [
+    (36, 0, 0, 15_000_000), (11, 0, 0, 0), (12, 0, 0, 5_000_000),
+    (24, 24, 0, 0), (24, 23, 0, 2_500_000), (24, 18, 0, 2_500_000),
+    (24, 17, 0, 5_000_000), (48, 24, 12, 5_000_000),
+])
+def test_eligible_period_and_rounding(worked, insured, paid, expected):
+    result = calculate_severance_allowance(worked, insured, paid, 10_000_000, eligible_termination=True)
+    assert result.total_amount == expected
+    assert not result.needs_clarification
+
+
+def test_inconsistent_or_missing_periods_need_clarification():
+    assert calculate_severance_allowance(24, 23, 12, 10_000_000, eligible_termination=True).needs_clarification
+    assert calculate_severance_allowance(24, None, 0, 10_000_000, eligible_termination=True).needs_clarification
+    assert calculate_severance_allowance(24, 0, 0, 10_000_000).needs_clarification
+
+
+def test_structured_severance_inputs_use_production_path():
+    result = BenefitCalculator.extract_and_calculate("Tính trợ cấp thôi việc", {
+        "worked_months": 24, "insured_months": 23, "paid_months": 0,
+        "avg_salary_6m": 10_000_000, "eligible_termination": True,
+    })
+    assert result is not None and result.total_amount == 2_500_000

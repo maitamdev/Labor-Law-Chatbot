@@ -1,0 +1,20 @@
+[
+  {
+    "id": "advance_contribution_discount_formula",
+    "question": "Theo khoản 2 Điều 6 Nghị định 159/2025/NĐ-CP, khi đóng trước BHXH tự nguyện cho nhiều năm thì công thức MĐ1 nhân hay chia cho hệ số lãi suất? Số mũ của (1+r) là i hay i-1? Tôi chỉ hỏi biểu thức, chưa yêu cầu tính ra tiền.",
+    "sources": ["ND_159_2025#d6-k2"],
+    "checks": ["chia|/|mau", "i\\s*[-−]\\s*1"]
+  },
+  {
+    "id": "shortfall_contribution_compound_formula",
+    "question": "Theo khoản 2 Điều 7 Nghị định 159/2025/NĐ-CP, công thức MĐ2 khi đóng BHXH tự nguyện một lần cho những năm còn thiếu dùng nhân hay chia cho (1+r), và số mũ là i hay i-1? Tôi chưa yêu cầu tính số tiền cụ thể.",
+    "sources": ["ND_159_2025#d7-k2"],
+    "checks": ["nhan|×", "\\^i|mu i|mu la i|\\^\\{i\\}"]
+  },
+  {
+    "id": "refund_support_outside_sum",
+    "question": "Trong công thức hoàn trả HT ở khoản 3 Điều 8 Nghị định 159/2025/NĐ-CP, khoản hỗ trợ M bị trừ một lần sau tổng hay bị trừ ở từng số hạng? Tổng chạy từ chỉ số nào đến chỉ số nào?",
+    "sources": ["ND_159_2025#d8-k3"],
+    "checks": ["mot lan|ngoai|sau tong", "n", "12", "m"]
+  }
+]

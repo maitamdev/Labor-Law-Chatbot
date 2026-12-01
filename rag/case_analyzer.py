@@ -45,6 +45,13 @@ class CaseAnalysisResult:
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
+    def question_for_missing_facts(self, issue_id: str | None = None) -> str:
+        """Ask for the specific unresolved facts already identified for this case."""
+        facts = list(dict.fromkeys(fact for profile in self.issue_profiles
+                                   if issue_id is None or profile.issue_id == issue_id
+                                   for fact in profile.missing_material_facts))
+        return "Bạn có thể cho biết " + " và ".join(facts[:2]) + " không?" if facts else ""
+
     def to_prompt_block(self) -> str:
         lines = [
             "[HỒ SƠ TÌNH HUỐNG DO HỆ THỐNG TRÍCH XUẤT - KHÔNG ĐƯỢC TỰ BỔ SUNG DỮ KIỆN]",
@@ -217,6 +224,12 @@ class CaseAnalyzer:
             issue_lower = issue_text.lower()
             combined_lower = f"{lower} {issue_lower}"
             for event in events:
+                # Contract length determines ordinary notice, not whether a statutory
+                # exception allows the worker to leave immediately.
+                if (event == "TERMINATION" and re.search(r"không (?:cần )?báo trước", combined_lower)
+                        and "EMPLOYEE_NO_NOTICE_EXCEPTION" in (getattr(issue, "required_evidence_roles", None) or [])
+                        and not re.search(r"báo trước (?:bao lâu|mấy ngày|bao nhiêu ngày)|bồi thường|trợ cấp", issue_lower)):
+                    continue
                 rules = self._MATERIAL_FACT_RULES.get(event, [])
                 for rule in rules:
                     label, signals = rule[0], rule[1]

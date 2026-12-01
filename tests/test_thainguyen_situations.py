@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from config.settings import PROJECT_ROOT
 from rag.qa_anchor import QuestionLawAnchorIndex
 
 
+@pytest.mark.local_data
 def test_thainguyen_situations_dataset_exists_and_valid():
     dataset_file = PROJECT_ROOT / "data/training/vietlabor_thainguyen_situations_chatml.jsonl"
     assert dataset_file.exists(), f"File {dataset_file} must exist."
@@ -33,6 +36,7 @@ def test_thainguyen_situations_dataset_exists_and_valid():
         assert "### 3. Khuyến nghị" in ans
 
 
+@pytest.mark.local_data
 def test_main_sft_dataset_contains_situations():
     main_file = PROJECT_ROOT / "data/training/vietlabor_sft_1000_chatml.jsonl"
     assert main_file.exists()
@@ -44,6 +48,7 @@ def test_main_sft_dataset_contains_situations():
     assert has_dung, "Tình huống Anh Lò Văn Dũng must be in the main training dataset."
 
 
+@pytest.mark.local_data
 def test_qa_anchor_index_nominates_thai_nguyen_questions():
     anchor_idx = QuestionLawAnchorIndex()
 

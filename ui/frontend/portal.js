@@ -1,5 +1,6 @@
 export default function(component) {
   const {parentElement, data, setTriggerValue} = component;
+  const browser = typeof data.browser_view === 'string' ? browserSession(data.browser_view) : null;
   const mount = parentElement.querySelector('.portal-mount');
   if (!mount) return;
   mount.__portalSaveFilters?.();
@@ -88,6 +89,11 @@ export default function(component) {
   };
   const emit = payload => {
     if (sending) return false;
+    if (browser && payload.type === 'logout') {
+      setBusy(true);
+      browser.submit('logout').catch(() => { setBusy(false); errorMessage('Chưa thể đăng xuất. Vui lòng thử lại.'); });
+      return true;
+    }
     try {
       const isRouteExit = payload.type === 'portal_route';
       setBusy(true, !isRouteExit);
@@ -112,6 +118,17 @@ export default function(component) {
       return false;
     }
   };
+  const syncPortalUrl = (route, id = '') => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('chat');
+      if (route) url.searchParams.set('portal', route);
+      else url.searchParams.delete('portal');
+      if (id) url.searchParams.set('portal_id', id);
+      else url.searchParams.delete('portal_id');
+      window.history.replaceState(window.history.state, '', url);
+    } catch (_) {}
+  };
   const navigateClient = (nextRoute, nextId = '') => {
     const views = data.views || {};
     const key = nextId ? `${nextRoute}:${nextId}` : nextRoute;
@@ -120,6 +137,7 @@ export default function(component) {
     saveFilters();
     currentView = nextRoute;
     currentSelectedId = nextId || '';
+    syncPortalUrl(currentView, currentSelectedId);
     mount.innerHTML = nextMarkup;
     mount.setAttribute('aria-busy', 'false');
     restoreFilters();

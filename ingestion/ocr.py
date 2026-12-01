@@ -7,7 +7,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import pymupdf
 from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
@@ -16,6 +16,8 @@ from ingestion.schemas import PageText
 
 logger = logging.getLogger(__name__)
 
+LOW_CONFIDENCE_THRESHOLD = 0.50
+
 # Vietnamese vowels with diacritics
 VIETNAMESE_DIACRITICS_REGEX = re.compile(
     r"[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđĐ]",
@@ -23,9 +25,9 @@ VIETNAMESE_DIACRITICS_REGEX = re.compile(
 )
 
 # Standard legal structural markers (including OCR variants)
-ARTICLE_REGEX = re.compile(r"\b(?:Điều|ĐIỀU|Dieu|DIEU|Điu|ĐIU)\s+\d+[a-z]?", re.IGNORECASE)
-CLAUSE_REGEX = re.compile(r"^\s*\d+\.\s+", re.MULTILINE)
-POINT_REGEX = re.compile(r"^\s*[a-zđ]\)\s+", re.MULTILINE | re.IGNORECASE)
+ARTICLE_REGEX = re.compile(r"\b(?:Điều|ĐIỀU|Dieu|DIEU|Điu|ĐIU)\s+\d+[a-zđ]?", re.IGNORECASE)
+CLAUSE_REGEX = re.compile(r"^\s*[1-9]\d{0,2}[a-zđ]?\.(?:[1-9]\d?)?\s+", re.MULTILINE | re.IGNORECASE)
+POINT_REGEX = re.compile(r"^\s*[a-zđ]\d*\)(?:[1-9]\d?)?\s+", re.MULTILINE | re.IGNORECASE)
 CHAPTER_REGEX = re.compile(r"\b(?:Chương|CHƯƠNG|Chuong|CHUONG)\s+[IVXLCDM\d]+", re.IGNORECASE)
 
 
@@ -44,6 +46,8 @@ class OCRProcessor:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.render_dpi = render_dpi
         self._engine = None
+        self.document_metadata: dict[str, dict[str, Any]] = {}
+        self.last_run_metadata: Optional[dict[str, Any]] = None
 
     def _get_engine(self) -> RapidOCR:
         if self._engine is None:
@@ -92,25 +96,66 @@ class OCRProcessor:
             return False
 
     def load_from_cache(self, doc_id: str, filename: str) -> list[PageText]:
-        """Loads cached OCR pages as PageText objects."""
+        """Loads cached OCR pages as PageText objects, preserving low-confidence review flags."""
         cache_file = self.get_cache_path(doc_id)
-        pages: list[PageText] = []
+        manifest_meta: dict[str, Any] = {}
+        raw_pages: list[dict[str, Any]] = []
+
         with open(cache_file, "r", encoding="utf-8") as f:
             for line in f:
+                if not line.strip():
+                    continue
                 data = json.loads(line)
                 if data.get("type") == "ocr_manifest":
+                    manifest_meta = dict(data)
                     continue
-                pages.append(
-                    PageText(
-                        doc_id=doc_id,
-                        filename=filename,
-                        page_number=data["page_number"],
-                        text=data["text"],
-                    )
+                raw_pages.append(data)
+
+        computed_low_pages: list[int] = []
+        for rec in raw_pages:
+            conf = rec.get("confidence")
+            effective_conf = float(conf) if conf is not None else 0.0
+            if effective_conf < LOW_CONFIDENCE_THRESHOLD or bool(rec.get("needs_review")):
+                computed_low_pages.append(int(rec["page_number"]))
+
+        manifest_low = manifest_meta.get("low_confidence_pages")
+        if isinstance(manifest_low, list):
+            low_confidence_pages = sorted({int(p) for p in manifest_low} | set(computed_low_pages))
+        else:
+            low_confidence_pages = sorted(set(computed_low_pages))
+
+        doc_needs_review = bool(manifest_meta.get("needs_review")) or bool(low_confidence_pages)
+        manifest_meta["low_confidence_pages"] = low_confidence_pages
+        manifest_meta["needs_review"] = doc_needs_review
+        self.document_metadata[doc_id] = manifest_meta
+        self.last_run_metadata = manifest_meta
+
+        low_pages_tuple = tuple(low_confidence_pages) if low_confidence_pages else None
+        pages: list[PageText] = []
+        for data in raw_pages:
+            page_num = int(data["page_number"])
+            conf = data.get("confidence")
+            conf_float = float(conf) if conf is not None else None
+            effective_conf = conf_float if conf_float is not None else 0.0
+            page_needs_review = (
+                bool(data.get("needs_review"))
+                or effective_conf < LOW_CONFIDENCE_THRESHOLD
+                or page_num in low_confidence_pages
+            )
+            pages.append(
+                PageText(
+                    doc_id=doc_id,
+                    filename=filename,
+                    page_number=page_num,
+                    text=data["text"],
+                    ocr_confidence=conf_float,
+                    needs_review=page_needs_review,
+                    low_confidence_pages=low_pages_tuple,
                 )
+            )
         return pages
 
-    def check_page_quality(self, text: str, confidence: Optional[float]) -> dict:
+    def check_page_quality(self, text: str, confidence: Optional[float]) -> dict[str, Any]:
         """Checks character count, diacritic ratio, abnormal characters, and legal units."""
         char_count = len(text)
         alpha_chars = [c for c in text if c.isalpha()]
@@ -125,7 +170,7 @@ class OCRProcessor:
         has_chapters = len(CHAPTER_REGEX.findall(text))
 
         is_suspicious = False
-        reasons = []
+        reasons: list[str] = []
 
         if char_count < 30:
             is_suspicious = True
@@ -135,7 +180,8 @@ class OCRProcessor:
             is_suspicious = True
             reasons.append("replacement_characters_found")
 
-        if confidence is not None and confidence < 0.50:
+        effective_conf = confidence if confidence is not None else 0.0
+        if effective_conf < LOW_CONFIDENCE_THRESHOLD:
             is_suspicious = True
             reasons.append("low_ocr_confidence")
 
@@ -147,6 +193,7 @@ class OCRProcessor:
             "points_detected": has_points,
             "chapters_detected": has_chapters,
             "confidence": round(confidence, 3) if confidence is not None else None,
+            "needs_review": is_suspicious,
             "quality_status": "manual_review" if is_suspicious else "pass",
             "reasons": reasons,
         }
@@ -172,7 +219,7 @@ class OCRProcessor:
         source_sha256 = self.compute_sha256(pdf_path)
 
         cache_path = self.get_cache_path(doc_id)
-        manifest_record = {
+        manifest_record: dict[str, Any] = {
             "type": "ocr_manifest",
             "doc_id": doc_id,
             "filename": filename,
@@ -182,10 +229,13 @@ class OCRProcessor:
             "ocr_engine": "rapidocr-onnxruntime",
             "ocr_model": "PP-OCRv4_mobile",
             "render_dpi": self.render_dpi,
+            "low_confidence_pages": [],
+            "needs_review": False,
         }
 
-        pages_extracted: list[PageText] = []
-        cached_records = [manifest_record]
+        raw_page_tuples: list[tuple[int, str, Optional[float], bool]] = []
+        cached_records: list[dict[str, Any]] = [manifest_record]
+        low_confidence_pages: list[int] = []
 
         t0 = time.time()
         for page_idx in range(total_pages):
@@ -198,10 +248,21 @@ class OCRProcessor:
             lines = [r[1] for r in res] if res else []
             scores = [float(r[2]) for r in res] if res else []
             text = "\n".join(lines)
-            conf = float(sum(scores) / len(scores)) if scores else None
+            conf = float(sum(scores) / len(scores)) if scores else 0.0
 
             quality = self.check_page_quality(text, conf)
+            page_low_conf = conf < LOW_CONFIDENCE_THRESHOLD
+            if page_low_conf:
+                low_confidence_pages.append(page_num)
+                logger.warning(
+                    "  [LOW OCR CONFIDENCE] %s page %d: avg_conf=%.3f (< %.2f) -> flagging needs_review=True",
+                    doc_id,
+                    page_num,
+                    conf,
+                    LOW_CONFIDENCE_THRESHOLD,
+                )
 
+            page_needs_review = page_low_conf or (quality["quality_status"] == "manual_review")
             page_record = {
                 "doc_id": doc_id,
                 "page_number": page_num,
@@ -209,25 +270,40 @@ class OCRProcessor:
                 "ocr_engine": "rapidocr-onnxruntime",
                 "ocr_model": "PP-OCRv4_mobile",
                 "confidence": conf,
+                "needs_review": page_needs_review,
                 "quality": quality,
             }
             cached_records.append(page_record)
-
-            pages_extracted.append(
-                PageText(
-                    doc_id=doc_id,
-                    filename=filename,
-                    page_number=page_num,
-                    text=text,
-                )
-            )
+            raw_page_tuples.append((page_num, text, conf, page_needs_review))
 
             if page_num % 5 == 0 or page_num == total_pages:
                 logger.info(f"    Trang {page_num}/{total_pages} hoàn tất...")
 
         doc.close()
         elapsed = time.time() - t0
-        logger.info(f"  [OCR DONE] {doc_id}: {total_pages} trang trong {elapsed:.1f}s ({elapsed/total_pages:.2f}s/trang)")
+        if total_pages > 0:
+            logger.info(
+                f"  [OCR DONE] {doc_id}: {total_pages} trang trong {elapsed:.1f}s ({elapsed/total_pages:.2f}s/trang)"
+            )
+
+        manifest_record["low_confidence_pages"] = low_confidence_pages
+        manifest_record["needs_review"] = bool(low_confidence_pages)
+        self.document_metadata[doc_id] = dict(manifest_record)
+        self.last_run_metadata = dict(manifest_record)
+
+        low_pages_tuple = tuple(low_confidence_pages) if low_confidence_pages else None
+        pages_extracted = [
+            PageText(
+                doc_id=doc_id,
+                filename=filename,
+                page_number=page_num,
+                text=text,
+                ocr_confidence=conf,
+                needs_review=page_needs_review,
+                low_confidence_pages=low_pages_tuple,
+            )
+            for page_num, text, conf, page_needs_review in raw_page_tuples
+        ]
 
         # Write to cache
         with open(cache_path, "w", encoding="utf-8") as f:

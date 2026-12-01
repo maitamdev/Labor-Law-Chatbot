@@ -111,7 +111,7 @@ def test_sickness_benefit_calculation():
     res = BenefitCalculator.calculate_sickness(preceding_salary=12_000_000, sick_days=10)
     assert res.needs_clarification is False
     assert res.total_amount == 3_750_000.0
-    assert "Điều 28" in res.legal_basis
+    assert "Điều 45" in res.legal_basis
     assert "75%" in res.formula_description
 
 
@@ -125,7 +125,7 @@ def test_maternity_benefit_calculation():
     )
     assert res.needs_clarification is False
     assert res.total_amount == 64_680_000.0
-    assert "Điều 38, Điều 39" in res.legal_basis
+    assert "Điều 58, Điều 59" in res.legal_basis
 
 
 def test_lump_sum_bhxh_calculation():
@@ -283,28 +283,28 @@ def test_sickness_all_percentage_branches():
     assert res_100.total_amount == 10_000_000.0
     assert res_100.formula_id == "SICKNESS_ARMED_FORCES_100"
 
-    # 3. 65% long-term > 180 days, contribution >= 30 years
+    # 3. 60 days at 75%, then 140 days at 65% under current Articles 43/45
     res_65 = BenefitCalculator.calculate_sickness(
         preceding_salary=salary, sick_days=200, is_long_term=True, contribution_years=32
     )
-    # daily = 24M * 0.65 / 24 = 650,000 -> 200 days = 130,000,000
-    assert res_65.total_amount == 130_000_000.0
+    # 60 * 750,000 + 140 * 650,000 = 136,000,000
+    assert res_65.total_amount == 136_000_000.0
     assert res_65.formula_id == "SICKNESS_LONGTERM_65"
 
-    # 4. 55% long-term > 180 days, contribution 15 to < 30 years
+    # 4. 40 days at 75%, then 160 days at 55%
     res_55 = BenefitCalculator.calculate_sickness(
         preceding_salary=salary, sick_days=200, is_long_term=True, contribution_years=20
     )
-    # daily = 24M * 0.55 / 24 = 550,000 -> 200 days = 110,000,000
-    assert res_55.total_amount == 110_000_000.0
+    # 40 * 750,000 + 160 * 550,000 = 118,000,000
+    assert res_55.total_amount == 118_000_000.0
     assert res_55.formula_id == "SICKNESS_LONGTERM_55"
 
-    # 5. 50% long-term > 180 days, contribution < 15 years
+    # 5. 30 days at 75%, then 170 days at 50%
     res_50 = BenefitCalculator.calculate_sickness(
         preceding_salary=salary, sick_days=200, is_long_term=True, contribution_years=10
     )
-    # daily = 24M * 0.50 / 24 = 500,000 -> 200 days = 100,000,000
-    assert res_50.total_amount == 100_000_000.0
+    # 30 * 750,000 + 170 * 500,000 = 107,500,000
+    assert res_50.total_amount == 107_500_000.0
     assert res_50.formula_id == "SICKNESS_LONGTERM_50"
 
 
@@ -320,12 +320,13 @@ def test_maternity_eligibility_and_paternity():
     )
     assert res_ineligible.is_eligible is False
     assert res_ineligible.total_amount == 0.0
-    assert "Điều 31" in res_ineligible.legal_basis
+    assert "Điều 50" in res_ineligible.legal_basis
 
     # Twins childbirth: 7 months leave + 2 * 2 * 2,340,000
     res_twins = BenefitCalculator.calculate_maternity(
         avg_salary_6m=10_000_000,
         children_count=2,
+        benefit_date="2026-06-30",
     )
     # leave = 6 + 1 = 7 months -> 70,000,000; allowance = 2 * 2,340,000 * 2 = 9,360,000 -> total 79,360,000
     assert res_twins.total_amount == 79_360_000.0
@@ -434,6 +435,7 @@ def test_employer_accident_all_brackets():
 # 13. Phase 5H.1 Corpus Scope Metadata Truthfulness
 # =============================================================================
 
+@pytest.mark.local_data
 def test_manifest_scope_truthfulness():
     import csv
     manifest_path = "data/raw/extended_wave2_manifest.csv"
@@ -458,3 +460,39 @@ def test_manifest_scope_truthfulness():
         assert int(r["ingested_articles"]) <= int(r["official_total_articles"])
         if expected_scope == "FULL_TEXT":
             assert int(r["ingested_articles"]) == int(r["official_total_articles"])
+
+
+def test_current_sickness_quota_and_previous_days_are_applied():
+    result = BenefitCalculator.calculate_sickness(24_000_000, 20, is_long_term=True, contribution_years=10, sick_days_used=25)
+    assert result.variables['standard_days'] == 5
+    assert result.variables['continued_days'] == 15
+    assert result.total_amount == 5 * 750_000 + 15 * 500_000
+    hazardous = BenefitCalculator.calculate_sickness(24_000_000, 45, is_long_term=True, contribution_years=10, condition_type='hazardous')
+    assert hazardous.variables['annual_limit'] == 40
+    assert hazardous.total_amount == 40 * 750_000 + 5 * 500_000
+    missing = BenefitCalculator.calculate_sickness(24_000_000, 45, is_long_term=True)
+    assert missing.needs_clarification and 'contribution_years' in missing.missing_fields
+
+
+def test_maternity_rest_exception_requires_total_contribution_history():
+    missing = BenefitCalculator.calculate_maternity(10_000_000, contribution_months_in_12m=3, is_special_condition=True)
+    assert missing.needs_clarification and 'total_contribution_months' in missing.missing_fields
+    eligible = BenefitCalculator.calculate_maternity(10_000_000, contribution_months_in_12m=3, is_special_condition=True, total_contribution_months=12)
+    assert eligible.is_eligible and not eligible.needs_clarification
+    ineligible = BenefitCalculator.calculate_maternity(10_000_000, contribution_months_in_12m=3, is_special_condition=True, total_contribution_months=10)
+    assert not ineligible.is_eligible
+
+
+def test_paternity_leave_does_not_inherit_female_contribution_threshold():
+    result = BenefitCalculator.calculate_maternity(12_000_000, contribution_months_in_12m=1, is_paternity=True)
+    assert result.is_eligible and result.total_amount == 2_500_000
+    assert 'Điều 53' in result.legal_basis and 'Điều 59' in result.legal_basis
+    second = BenefitCalculator.calculate_maternity(12_000_000, is_paternity=True, paternity_case='second_child',
+                                                   benefit_date='2026-07-01', previous_child_alive=True)
+    assert second.variables['paternity_days'] == 10
+
+
+def test_male_pension_under_twenty_years_adds_one_percent_per_year():
+    result = BenefitCalculator.calculate_pension(10_000_000, 'male', 18)
+    assert result.variables['pension_rate'] == pytest.approx(0.43)
+    assert result.total_amount == 4_300_000

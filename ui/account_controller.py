@@ -10,19 +10,102 @@ from urllib.parse import urlsplit
 
 import streamlit as st
 
-from app.accounts import AccountError, Accounts
+from app.accounts import AccountError, Accounts, AccountUnavailable
 from app.admin_service import AdminService, audit_details, filter_audits, safe_id, submit_feedback
+from app.browser_sessions import BrowserAccounts, cookie_name, sessions_for, view_tag
 from config.supabase import SupabaseConfig
 from ui.components.account_portal import PORTAL_VIEWS, render_portal
 from ui.utils.cloud_history import SupabaseSessionManager
 
 logger = logging.getLogger(__name__)
 
+PERSISTENT_PORTAL_VIEWS = {
+    v for v in PORTAL_VIEWS
+    if v.startswith("admin-") or v in {"account-profile", "account-privacy", "account-password"}
+}
+PORTAL_SELECTED_VIEWS = {"admin-user-detail", "admin-document-add", "admin-feedback"}
+
+
+def _clear_portal_query_params():
+    query_params = getattr(st, "query_params", None)
+    if query_params is None:
+        return
+    for key in ("portal", "portal_id"):
+        if key in query_params:
+            del query_params[key]
+
+
+def _sync_portal_query_params(view: str, selected: str = ""):
+    query_params = getattr(st, "query_params", None)
+    if query_params is None:
+        return
+    if "chat" in query_params:
+        del query_params["chat"]
+    if view in PERSISTENT_PORTAL_VIEWS:
+        if query_params.get("portal") != view:
+            query_params["portal"] = view
+        selected_str = str(selected or "")
+        if selected_str and view in PORTAL_SELECTED_VIEWS:
+            if query_params.get("portal_id") != selected_str:
+                query_params["portal_id"] = selected_str
+        elif "portal_id" in query_params:
+            del query_params["portal_id"]
+    else:
+        _clear_portal_query_params()
+
 
 def accounts_client():
-    if "_accounts_client" not in st.session_state:
-        st.session_state["_accounts_client"] = Accounts(SupabaseConfig.load())
-    return st.session_state["_accounts_client"]
+    current = st.session_state.get("_accounts_client")
+    if current is None:
+        try:
+            config = SupabaseConfig.load()
+        except (OSError, ValueError):
+            if not st.session_state.get("_account_config_error"):
+                logger.warning("Could not load the Supabase connection settings.")
+                st.session_state["_account_config_error"] = True
+                st.session_state["ui_notice"] = "Đăng nhập tạm ngưng do cấu hình kết nối. Bạn vẫn có thể tra cứu với tư cách khách."
+            return Accounts(SupabaseConfig())
+        st.session_state.pop("_account_config_error", None)
+        current = Accounts(config)
+    host = st.context.headers.get("x-vietlabor-browser-host")
+    if host:
+        config = current.config
+        handle = st.context.cookies.get(cookie_name(host, config.url), "")
+        owner = sessions_for(config).owner(handle) if handle else None
+        tag = view_tag(handle) if owner else ""
+        if tag != st.session_state.get("_browser_view", ""):
+            _clear_session_state()
+            current = Accounts(config)
+        if owner and not isinstance(current, BrowserAccounts):
+            try:
+                current = BrowserAccounts(config, handle, owner, sessions_for(config))
+            except AccountError:
+                current = Accounts(config)
+                tag = ""
+        st.session_state["_browser_view"] = tag
+    st.session_state["_accounts_client"] = current
+    return current
+
+
+def _forget_login(client):
+    if isinstance(client, BrowserAccounts):
+        client.store.forget(client.handle)
+    client.session.clear()
+
+
+def discard_pending_chat():
+    future = st.session_state.pop("pending_chat_future", None)
+    if future is not None:
+        future.cancel()
+    for key in list(st.session_state):
+        if key.startswith("pending_") or key == "_last_rendered_progress_token":
+            del st.session_state[key]
+
+
+def _clear_session_state():
+    discard_pending_chat()
+    for key in list(st.session_state):
+        del st.session_state[key]
 
 
 def resolve_account(client):
@@ -41,21 +124,56 @@ def resolve_account(client):
         st.rerun()
     if client.session:
         try:
-            return client.identity()
+            profile = client.identity()
+            query_params = getattr(st, "query_params", None)
+            if query_params is not None and "portal_view" not in st.session_state:
+                requested_portal = str(query_params.get("portal", "") or "").strip()
+                requested_id = str(query_params.get("portal_id", "") or "").strip()
+                if requested_portal in PERSISTENT_PORTAL_VIEWS:
+                    route(
+                        requested_portal,
+                        profile,
+                        client.config.configured,
+                        selected=requested_id,
+                        rerun=False,
+                    )
+            if isinstance(client, BrowserAccounts) and "ui_view" not in st.session_state:
+                st.session_state["ui_view"] = "chat"
+                if profile["role"] == "admin" and "chat" not in (query_params or {}):
+                    st.session_state.setdefault("portal_view", "admin-dashboard")
+            return profile
+        except AccountUnavailable as exc:
+            st.error(str(exc))
+            st.button("Thử lại", key="retry_account_connection")
+            if st.button("Dùng chế độ khách trên trình duyệt này", key="continue_as_guest"):
+                _forget_login(client)
+                _clear_session_state()
+                _clear_portal_query_params()
+                st.session_state["ui_notice"] = "Đã đóng phiên trên trình duyệt này. Bạn đang dùng chế độ khách."
+                st.rerun()
+            st.stop()
         except AccountError as exc:
-            client.session.clear()
-            st.session_state.pop("_cloud_history", None)
+            _forget_login(client)
+            _clear_session_state()
+            _clear_portal_query_params()
             st.session_state["ui_notice"] = str(exc)
+            st.rerun()
     return None
 
 
-def history_manager(client, profile):
+def open_account_conversation(client, profile, conversation_id, *, prefer_new=False):
+    owner_id = profile["id"]
     manager = st.session_state.get("_cloud_history")
-    if manager is None or manager.owner_id != profile["id"]:
-        manager = SupabaseSessionManager(client, profile["id"])
+    if manager is None or manager.owner_id != owner_id:
+        manager = SupabaseSessionManager(client, owner_id)
         st.session_state["_cloud_history"] = manager
     manager.synchronize_privacy()
-    return manager
+    if prefer_new and not conversation_id:
+        empty = next((c for c in manager.load_conversations() if not c.get("messages")), None)
+        if empty is not None:
+            return manager, empty
+        return manager, manager.create_conversation("Cuộc trò chuyện mới")
+    return manager, manager.ensure_conversation(conversation_id)
 
 
 def logout(client):
@@ -63,12 +181,25 @@ def logout(client):
         client.logout()
     except AccountError:
         client.session.clear()
-    for key in list(st.session_state):
-        del st.session_state[key]
+    _clear_session_state()
+    _clear_portal_query_params()
     st.rerun()
 
 
-def authenticate_action(client, action, guest_history):
+def _finish_password_flow(client, view, notice=""):
+    try:
+        client.logout()
+    except AccountError:
+        notice = notice or "Mật khẩu đã đổi. Phiên trên trình duyệt này đã đóng. Chưa xác nhận được việc thu hồi phiên trên máy chủ."
+    finally:
+        client.session.clear()
+        _clear_session_state()
+    st.session_state["portal_view"] = view
+    st.session_state["portal_notice"] = notice
+    _clear_portal_query_params()
+
+
+def authenticate_action(client, action):
     mode = str(action.get("mode", "login"))
     email = str(action.get("username", "")).strip()
     try:
@@ -84,22 +215,16 @@ def authenticate_action(client, action, guest_history):
             client.recover(email)
             st.session_state.update(auth_open=True, auth_mode="reset-sent")
         elif mode == "login":
+            if "_browser_view" in st.session_state:
+                raise AccountError("Vui lòng tải lại trang để mở biểu mẫu đăng nhập.")
             profile = client.login(email, str(action.get("password", "")))
-            destination = history_manager(client, profile)
-            imported = destination.import_conversations(guest_history.load_conversations())
-            active = imported.get(st.session_state.get("active_conv_id", ""))
-            if active:
-                st.session_state["active_conv_id"] = active
-            for key in list(st.session_state):
-                if key.startswith("chat_service::") or key in {
-                    "guest_history_manager",
-                    "pending_query",
-                    "pending_chat_future",
-                    "pending_chat_conv_id",
-                }:
-                    del st.session_state[key]
+            _clear_session_state()
+            st.session_state["_accounts_client"] = client
             st.session_state["portal_view"] = "admin-dashboard" if profile["role"] == "admin" else ""
-            st.session_state["ui_notice"] = "Đã đăng nhập. Lịch sử được lưu riêng cho tài khoản của bạn."
+            st.session_state["ui_view"] = "chat"
+            st.session_state["ui_notice"] = "Đã đăng nhập."
+            if profile["role"] != "admin":
+                _clear_portal_query_params()
         else:
             raise AccountError("Yêu cầu xác thực không hợp lệ.")
     except AccountError as exc:
@@ -110,13 +235,47 @@ def authenticate_action(client, action, guest_history):
     st.rerun()
 
 
+def delete_chat_history(client, profile):
+    from app.answer_cache import clear_namespace
+
+    owner_id = profile["id"] if profile else st.session_state["guest_session_id"]
+    if profile:
+        if client.identity()["id"] != owner_id:
+            raise AccountError("Phiên đăng nhập đã thay đổi. Vui lòng tải lại.")
+        client.rpc("delete_my_conversations")
+    clear_namespace(owner_id)
+    discard_pending_chat()
+    for key in list(st.session_state):
+        if key.startswith("chat_service::") or key in {
+            "_cloud_history", "guest_history_manager", "active_conv_id", "typing_msg_id",
+            "submitted_query", "submitted_attachment", "portal_download",
+        }:
+            st.session_state.pop(key, None)
+
+
 def route(view, profile, configured=True, selected="", *, rerun=True):
+    if view == "chat-history":
+        if profile:
+            st.session_state["_open_chat_history"] = profile["id"]
+            view = "chat"
+        else:
+            view = "access-denied"
     allowed = PORTAL_VIEWS | {"home", "chat"}
     if view not in allowed:
         return
     if view in {"home", "chat"}:
+        recovery = st.session_state.pop("_recovery_client", None)
+        if recovery:
+            try:
+                recovery.logout()
+            except AccountError:
+                recovery.session.clear()
+        for key in ("_pending_auth_token_hash", "_pending_auth_link_type", "_invite_password_saved",
+                    "_password_notice", "_recovery_type"):
+            st.session_state.pop(key, None)
         st.session_state["portal_view"] = ""
         st.session_state["ui_view"] = view
+        _clear_portal_query_params()
     elif view.startswith("admin-"):
         st.session_state["portal_view"] = view if profile and profile["role"] == "admin" else "access-denied"
     elif (
@@ -128,12 +287,16 @@ def route(view, profile, configured=True, selected="", *, rerun=True):
     else:
         st.session_state["portal_view"] = view
     st.session_state["portal_selected"] = str(selected or "")
+    if st.session_state.get("portal_view"):
+        _sync_portal_query_params(st.session_state["portal_view"], st.session_state["portal_selected"])
     if rerun:
         st.rerun()
 
 
 def dispatch_portal(client, profile, action, *, rerun_on_route=True):
     kind = action.get("type")
+    if not isinstance(kind, str):
+        raise AccountError("Thao tác không hợp lệ.")
     fields = action.get("fields") or {}
     if not isinstance(fields, dict):
         raise AccountError("Dữ liệu biểu mẫu không hợp lệ.")
@@ -151,40 +314,56 @@ def dispatch_portal(client, profile, action, *, rerun_on_route=True):
     if kind == "portal_refresh":
         return
     if kind == "account_verify_link":
-        token_hash = st.session_state.pop("_pending_auth_token_hash", "")
-        link_type = st.session_state.pop("_pending_auth_link_type", "")
+        token_hash = st.session_state.get("_pending_auth_token_hash", "")
+        link_type = st.session_state.get("_pending_auth_link_type", "")
         verifier = Accounts(client.config)
         try:
             verifier.verify_email_link(token_hash, link_type)
+        except AccountUnavailable as exc:
+            st.session_state["portal_view"] = "account-link-confirm"
+            st.session_state["portal_error"] = str(exc)
+            return
         except AccountError as exc:
+            st.session_state.pop("_pending_auth_token_hash", None)
+            st.session_state.pop("_pending_auth_link_type", None)
             st.session_state["portal_view"] = "account-link-error"
             st.session_state["portal_error"] = str(exc)
             return
+        st.session_state.pop("_pending_auth_token_hash", None)
+        st.session_state.pop("_pending_auth_link_type", None)
         if link_type in {"recovery", "invite"}:
+            _forget_login(client)
+            _clear_session_state()
             st.session_state["_recovery_client"] = verifier
             st.session_state["_recovery_type"] = link_type
             st.session_state["portal_view"] = "account-recovery"
         else:
-            verifier.logout()
+            try:
+                verifier.logout()
+            except AccountError:
+                verifier.session.clear()
             st.session_state["portal_view"] = ""
             st.session_state["auth_open"] = True
             st.session_state["auth_mode"] = "login"
             st.session_state["ui_notice"] = "Email đã được xác minh. Bạn có thể đăng nhập."
         return
-    if kind == "account_reset_password":
+    if kind in {"account_reset_password", "account_accept_invite"}:
         verifier = st.session_state.get("_recovery_client")
         if verifier is None:
             raise AccountError("Liên kết khôi phục đã hết hạn. Hãy gửi yêu cầu mới.")
-        verifier.change_password(
-            None, str(fields.get("password", "")), str(fields.get("confirm_password", "")), recovery=True
-        )
+        if kind == "account_accept_invite" and not st.session_state.get("_invite_password_saved"):
+            raise AccountError("Cần đặt mật khẩu qua liên kết mời trước khi tiếp tục.")
+        if not st.session_state.get("_invite_password_saved"):
+            st.session_state["_password_notice"] = verifier.change_password(
+                None, str(fields.get("password", "")), str(fields.get("confirm_password", "")), recovery=True
+            )
         if st.session_state.get("_recovery_type") == "invite":
-            verifier.rpc("accept_administrator_invitation")
-        verifier.logout()
-        st.session_state.pop("_recovery_client", None)
-        st.session_state.pop("_recovery_type", None)
-        client.session.clear()
-        st.session_state["portal_view"] = "account-reset-success"
+            st.session_state["_invite_password_saved"] = True
+            st.session_state["portal_view"] = "account-invite-accept"
+            # A lost response may follow a successful acceptance. Read the trusted profile on retry.
+            if kind != "account_accept_invite" or verifier.identity()["role"] != "admin":
+                verifier.rpc("accept_administrator_invitation")
+        _finish_password_flow(verifier, "account-reset-success", st.session_state.get("_password_notice") or "")
         return
     if not profile:
         raise AccountError("Bạn cần đăng nhập để tiếp tục.")
@@ -192,14 +371,12 @@ def dispatch_portal(client, profile, action, *, rerun_on_route=True):
         client.identity()
         client.update_name(str(fields.get("full_name", "")))
     elif kind == "account_change_password":
-        client.change_password(
+        notice = client.change_password(
             str(fields.get("current_password", "")),
             str(fields.get("password", "")),
             str(fields.get("confirm_password", "")),
         )
-        client.logout()
-        st.session_state.pop("_cloud_history", None)
-        st.session_state["portal_view"] = "account-password-success"
+        _finish_password_flow(client, "account-password-success", notice)
     elif kind == "account_logout_others":
         client.identity()
         client.logout("others")
@@ -207,19 +384,16 @@ def dispatch_portal(client, profile, action, *, rerun_on_route=True):
         client.recover(client.identity()["email"])
     elif kind == "account_export_history":
         trusted = client.identity()
-        rows = client.rows("conversations", select="id,payload", filters={"owner_id":"eq." + trusted["id"]}, order="updated_at.desc")
-        st.session_state["portal_download"] = {"name":"lich-su-cua-toi.json", "mime":"application/json",
-            "content":json.dumps({"conversations":[row["payload"] for row in rows]},ensure_ascii=False,indent=2)}
+        owner_id = trusted["id"]
+        export = {"conversations": SupabaseSessionManager(client, owner_id).export_conversations()}
+        st.session_state["portal_download"] = {
+            "name": "lich-su-cua-toi.json", "mime": "application/json",
+            "content": json.dumps(export, ensure_ascii=False, indent=2),
+        }
     elif kind == "account_delete_history":
-        trusted = client.identity()
         if fields.get("confirmed") is not True:
             raise AccountError("Cần xác nhận trước khi xóa lịch sử của bạn.")
-        client.rpc("delete_my_conversations")
-        from app.answer_cache import clear_namespace
-        clear_namespace(trusted["id"])
-        for key in list(st.session_state):
-            if key.startswith("chat_service::") or key.startswith("pending_") or key in {"_cloud_history","active_conv_id","typing_msg_id","submitted_query","submitted_attachment"}:
-                st.session_state.pop(key, None)
+        delete_chat_history(client, profile)
     elif kind in {"account_feedback_withdraw", "account_feedback_delete"}:
         client.identity()
         client.rpc("withdraw_my_feedback_consent" if kind == "account_feedback_withdraw" else "delete_my_feedback",
@@ -243,7 +417,7 @@ def dispatch_portal(client, profile, action, *, rerun_on_route=True):
         elif kind == "admin_document_save":
             st.session_state["portal_selected"] = service.document_save(fields, action.get("upload"))
         elif kind == "admin_document_approve":
-            job = service.approve_document(fields.get("id"), fields.get("confirmed"))
+            job = service.approve_document(fields.get("id"), fields.get("confirmed"), fields.get("updated_at"))
             from app.admin_jobs import launch
 
             launch(client, job)
@@ -273,6 +447,8 @@ def dispatch_portal(client, profile, action, *, rerun_on_route=True):
             }
         elif kind == "admin_settings_save":
             service.save_settings(fields)
+        elif kind == "admin_cache_clear":
+            service.clear_answer_cache()
         elif kind in {"admin_health", "admin_backup", "admin_restore"}:
             if kind == "admin_restore" and fields.get("confirmed") is not True:
                 raise AccountError("Cần xác nhận bản sao lưu trước khi khôi phục.")
@@ -350,6 +526,7 @@ def _handle_portal_action(client, profile, action, *, before_render=False):
         "account_feedback_delete": "Đã xóa phản hồi của bạn.",
         "admin_settings_save": "Đã lưu cài đặt ứng dụng.",
         "admin_health": "Đã tạo tác vụ kiểm tra dịch vụ.",
+        "admin_cache_clear": "Đã làm mới bộ nhớ đệm câu trả lời của tiến trình này. Lịch sử trò chuyện được giữ nguyên.",
         "admin_backup": "Đã tạo tác vụ sao lưu.",
         "admin_restore": "Đã tạo tác vụ khôi phục metadata.",
         "admin_job_retry": "Đã gửi yêu cầu chạy lại tác vụ.",
@@ -387,24 +564,24 @@ def render_account_portal(client, profile):
         st.session_state.pop("_pending_portal_action", None),
         before_render=True,
     )
-    if acted and profile and client.session:
-        try:
-            profile = client.identity()
-        except AccountError:
-            pass
+    if acted and profile:
+        profile = resolve_account(client)
     view = st.session_state.get("portal_view", "")
     if not view:
         return
     if view not in PORTAL_VIEWS:
         st.session_state["portal_view"] = ""
         return
-    if view == "account-recovery" and not st.session_state.get("_recovery_client"):
+    if view in {"account-recovery", "account-invite-accept"} and not st.session_state.get("_recovery_client"):
+        view = "access-denied"
+    elif view == "account-invite-accept" and not st.session_state.get("_invite_password_saved"):
         view = "access-denied"
     elif (
         view.startswith("account-")
         and not profile
         and view not in {
             "account-recovery",
+            "account-invite-accept",
             "account-link-confirm",
             "account-link-error",
             "account-password-success",
@@ -414,9 +591,9 @@ def render_account_portal(client, profile):
         view = "access-denied"
     data = {}
     error = st.session_state.pop("portal_error", "")
-    if profile and profile.get("role") == "admin" and (view.startswith("admin-") or view in {"account-profile", "account-privacy", "account-password"}):
+    if profile and profile.get("role") == "admin" and view.startswith("admin-"):
         try:
-            data = AdminService(client).load(view, preload_all=True)
+            data = AdminService(client).load(view)
             if not (data.get("permissions") or {}).get("configured"):
                 error = "Cần chạy migration 202610240003 trong Supabase để bật đầy đủ các giới hạn quyền riêng tư. Quyền cấp admin đang bị khóa."
             if view in {"admin-operations", "admin-audit"}:
@@ -430,7 +607,7 @@ def render_account_portal(client, profile):
             error = "Không tải được dữ liệu trang này. Hãy thử tải lại; nếu lỗi lặp lại, kiểm tra log máy chủ."
     elif view.startswith("admin-"):
         view = "access-denied"
-    elif view in {"account-profile", "account-privacy", "account-password"} and profile:
+    elif view == "account-privacy" and profile:
         try:
             client.identity()
             data["my_feedback"] = client.rpc("my_feedback") or []
@@ -445,7 +622,9 @@ def render_account_portal(client, profile):
         data["supabase_dashboard"] = "https://supabase.com/dashboard/project/" + hostname.split(".")[0]
     from app.admin_jobs import list_backups
 
+    _sync_portal_query_params(view, st.session_state.get("portal_selected", ""))
     result = render_portal(
+        browser_view=st.session_state.get("_browser_view"),
         view=view,
         profile=profile,
         data=data,
@@ -453,7 +632,7 @@ def render_account_portal(client, profile):
         selected=st.session_state.get("portal_selected", ""),
         message=st.session_state.pop("portal_notice", ""),
         error=error,
-        backups=list_backups() if profile and profile.get("role") == "admin" else [],
+        backups=list_backups() if view == "admin-audit" and "admin_audit" in data else [],
         download=st.session_state.pop("portal_download", None),
         on_action_change=_capture_portal_action,
         form_draft=st.session_state.pop("_portal_form_draft", None),

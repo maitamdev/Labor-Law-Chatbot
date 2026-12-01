@@ -12,7 +12,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
-def run_health_checks() -> dict:
+def run_health_checks(generation_root: Path | None = None) -> dict:
     results: dict[str, Any] = {"vector_db_exists": False, "bm25_index_exists": False}
     try:
         from config.settings import BM25_INDEX_DIR, CHROMA_INDEX_DIR, PRODUCTION_CORPUS_PATH
@@ -22,6 +22,11 @@ def run_health_checks() -> dict:
         return results
 
     results["config_loaded"] = CFG_ROOT.exists()
+    # Admin-built generations use a separate, atomically activated corpus.
+    if generation_root is not None:
+        PRODUCTION_CORPUS_PATH = generation_root / "corpus.jsonl"
+        BM25_INDEX_DIR = generation_root / "bm25"
+        CHROMA_INDEX_DIR = generation_root / "chroma"
     results["vector_db_exists"] = CHROMA_INDEX_DIR.is_dir()
     results["bm25_index_exists"] = BM25_INDEX_DIR.is_dir()
     results["corpus_exists"] = PRODUCTION_CORPUS_PATH.is_file()

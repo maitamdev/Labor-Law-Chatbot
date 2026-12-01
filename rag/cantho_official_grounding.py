@@ -10,6 +10,8 @@ from __future__ import annotations
 import difflib
 import json
 import re
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Optional
 
 from config.settings import CAN_THO_OFFICIAL_GROUNDING
@@ -20,10 +22,9 @@ _MIN_SEQ_SHORT = 0.94
 _MIN_RUNNER_UP_MARGIN = 0.04
 
 
-def _load_situations() -> list[dict[str, Any]]:
-    if not CANTHO_SITUATIONS.is_file():
-        return []
-    return json.loads(CANTHO_SITUATIONS.read_text(encoding="utf-8"))
+@lru_cache(maxsize=1)
+def _official_questions(path: Path, mtime_ns: int, size: int) -> list[tuple[str, dict[str, Any]]]:
+    return [(_normal(row.get("question", "")), row) for row in json.loads(path.read_text(encoding="utf-8"))]
 
 
 def _situation_by_number(num: int, situations: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -93,15 +94,23 @@ def _chunks_for_anchor_row(
 
 def _best_cantho_situation_match(query: str) -> Optional[tuple[dict[str, Any], float]]:
     """Match user text directly to the official situation bank (not the mixed QA anchor index)."""
-    situations = _load_situations()
-    if not situations:
+    try:
+        stat = CANTHO_SITUATIONS.stat()
+        situations = _official_questions(CANTHO_SITUATIONS, stat.st_mtime_ns, stat.st_size)
+    except (OSError, ValueError):
         return None
     q_norm = _normal(query)
+    q_len = len(q_norm)
+    min_seq = _MIN_SEQ_LONG if q_len >= 100 else _MIN_SEQ_SHORT
     best_sit: Optional[dict[str, Any]] = None
     best_sim = 0.0
     runner_sim = 0.0
-    for sit in situations:
-        sim = difflib.SequenceMatcher(None, q_norm, _normal(sit.get("question", ""))).ratio()
+    for official, sit in situations:
+        # Even a perfect shorter-string match cannot reach this score. Keep
+        # potential runners-up so the ambiguity margin is unchanged.
+        if 2 * min(q_len, len(official)) < (min_seq - _MIN_RUNNER_UP_MARGIN) * (q_len + len(official)):
+            continue
+        sim = difflib.SequenceMatcher(None, q_norm, official).ratio()
         if sim > best_sim:
             runner_sim = best_sim
             best_sim = sim
@@ -110,8 +119,6 @@ def _best_cantho_situation_match(query: str) -> Optional[tuple[dict[str, Any], f
             runner_sim = sim
     if not best_sit:
         return None
-    q_len = len(q_norm)
-    min_seq = _MIN_SEQ_LONG if q_len >= 100 else _MIN_SEQ_SHORT
     if best_sim < min_seq:
         return None
     if best_sim - runner_sim < _MIN_RUNNER_UP_MARGIN and runner_sim > 0:
@@ -148,19 +155,10 @@ def try_cantho_official_grounding(
     if not row["law_anchors"]:
         return None
 
-    if seq_sim < 0.98:
-        fact_markers = (
-            r"\bchị\s+[a-zđ]\b",
-            r"\banh\s+[a-zđ]\b",
-            r"\bông\s+[a-zđ]\b",
-            r"\bbà\s+[a-zđ]\b",
-        )
-        anchor_low = (sit.get("question") or "").lower()
-        q_low = query.lower()
-        for pat in fact_markers:
-            m = re.search(pat, anchor_low, re.IGNORECASE)
-            if m and m.group(0).lower() not in q_low:
-                return None
+    # One negation or changed fact can reverse the outcome, even at >99%
+    # similarity. Related examples may nominate evidence, never their verdict.
+    if _normal(query) != _normal(str(sit.get("question") or "")):
+        return None
 
     chunks = _chunks_for_anchor_row(anchor_index, row)
     if not chunks:

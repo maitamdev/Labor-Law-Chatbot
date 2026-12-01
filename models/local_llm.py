@@ -7,12 +7,12 @@ Wraps local Qwen instruct model using LangChain ChatOllama adapter.
 """
 from __future__ import annotations
 
-import json
 import logging
-import urllib.error
-import urllib.request
+import os
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
+import requests
 from langchain_ollama import ChatOllama
 
 from config.settings import (
@@ -29,6 +29,19 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_OLLAMA_URL = OLLAMA_BASE_URL
 DEFAULT_MODEL_NAME = OLLAMA_MODEL
+DEFAULT_REQUEST_TIMEOUT = 150.0  # A cold local model can take over a minute before its first token.
+
+
+def _resolve_request_timeout(explicit_timeout: Optional[float] = None) -> float:
+    """Resolve Ollama HTTP request timeout in seconds from explicit arg or OLLAMA_REQUEST_TIMEOUT."""
+    if explicit_timeout is not None:
+        return max(1.0, float(explicit_timeout))
+    raw = os.getenv("OLLAMA_REQUEST_TIMEOUT", str(DEFAULT_REQUEST_TIMEOUT)).strip()
+    try:
+        parsed = float(raw)
+        return parsed if parsed > 0 else DEFAULT_REQUEST_TIMEOUT
+    except ValueError:
+        return DEFAULT_REQUEST_TIMEOUT
 
 LEGAL_ANSWER_JSON_SCHEMA = {
     "type": "object",
@@ -55,29 +68,46 @@ LEGAL_ANSWER_JSON_SCHEMA = {
 }
 
 
+def _validate_ollama_url(base_url: str) -> str:
+    """Accept configured HTTP(S) services, including Docker and reverse proxies."""
+    if not isinstance(base_url, str):
+        raise ValueError("Ollama endpoint must be an HTTP(S) URL.")
+    url = base_url.strip().rstrip("/")
+    parsed = urlsplit(url)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or any(char.isspace() for char in url)):
+        raise ValueError("Ollama endpoint must be an HTTP(S) URL without credentials, query or fragment.")
+    _ = parsed.port  # Validate malformed/out-of-range ports before any network call.
+    return url
+
+
 def check_ollama_health(base_url: str = DEFAULT_OLLAMA_URL) -> Dict[str, Any]:
     """Checks whether the local Ollama daemon is reachable and lists available models."""
-    tags_url = f"{base_url.rstrip('/')}/api/tags"
     try:
-        req = urllib.request.Request(tags_url, headers={"User-Agent": "VietLabor-AI"})
-        with urllib.request.urlopen(req, timeout=5) as response:
-            if response.status == 200:
-                data = json.loads(response.read().decode("utf-8"))
-                models = [m.get("name") for m in data.get("models", [])]
-                return {
-                    "online": True,
-                    "base_url": base_url,
-                    "models": models,
-                    "error": None,
-                }
-    except Exception as e:
-        return {
-            "online": False,
-            "base_url": base_url,
-            "models": [],
-            "error": str(e),
-        }
-    return {"online": False, "base_url": base_url, "models": [], "error": "Unknown state"}
+        tags_url = f"{_validate_ollama_url(base_url)}/api/tags"
+        for attempt in range(2):
+            try:
+                with requests.get(tags_url, headers={"User-Agent": "VietLabor-AI"},
+                                  timeout=(2, 5), allow_redirects=False) as response:
+                    if response.status_code in (502, 503) and attempt == 0:
+                        continue
+                    if response.status_code != 200:
+                        break
+                    data = response.json()
+            except (requests.Timeout, requests.ConnectionError):
+                if attempt == 0:
+                    continue
+                raise
+            if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+                raise ValueError("Invalid Ollama model list.")
+            models = [m["name"] for m in data["models"]
+                      if isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"].strip()]
+            return {"online": True, "base_url": base_url, "models": models, "error": None}
+    except (requests.RequestException, ValueError, TypeError):
+        pass
+    return {"online": False, "base_url": base_url, "models": [],
+            "error": "Không thể kết nối hoặc phản hồi Ollama không hợp lệ."}
 
 
 def _split_model_name(name: str) -> tuple[str, str]:
@@ -128,15 +158,17 @@ class LocalLLMManager:
         num_ctx: int = OLLAMA_NUM_CTX,
         num_gpu: int = OLLAMA_NUM_GPU,
         keep_alive: str = OLLAMA_KEEP_ALIVE,
+        request_timeout: Optional[float] = None,
     ):
 
         self.model_name = model_name
-        self.base_url = base_url
+        self.base_url = _validate_ollama_url(base_url)
         self.temperature = temperature
         self.num_predict = num_predict
         self.num_ctx = num_ctx
         self.num_gpu = num_gpu
         self.keep_alive = keep_alive
+        self.request_timeout: float = _resolve_request_timeout(request_timeout)
         self._llm: Optional[ChatOllama] = None
 
     def get_llm(self) -> ChatOllama:
@@ -178,6 +210,7 @@ class LocalLLMManager:
                 seed=42,
                 top_p=0.9,
                 repeat_penalty=1.05,
+                client_kwargs={"timeout": self.request_timeout},
             )
         return self._llm
 
@@ -198,6 +231,7 @@ class LocalLLMManager:
             keep_alive=self.keep_alive,
             format=json_schema if json_schema is not None else "",
             seed=42,
+            client_kwargs={"timeout": self.request_timeout},
         )
 
     def warm_up(self, timeout: float = 120.0) -> bool:
@@ -208,18 +242,18 @@ class LocalLLMManager:
         """
         try:
             self.get_llm()
-            payload = json.dumps({
+            payload = {
                 "model": self.model_name, "prompt": "", "keep_alive": self.keep_alive,
+                "stream": False,
                 # Must match the chat options: a different num_ctx/num_gpu makes
                 # Ollama reload the model on the first real question.
                 "options": {"num_ctx": self.num_ctx, "num_gpu": self.num_gpu},
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                f"{self.base_url.rstrip('/')}/api/generate", data=payload,
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                ok = resp.status == 200
+            }
+            with requests.post(
+                f"{_validate_ollama_url(self.base_url)}/api/generate", json=payload,
+                timeout=(5, timeout), allow_redirects=False,
+            ) as resp:
+                ok = resp.status_code == 200
             logger.info("Ollama model '%s' warm-up %s", self.model_name, "done" if ok else "failed")
             return ok
         except Exception as exc:

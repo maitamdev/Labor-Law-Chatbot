@@ -1,6 +1,8 @@
 """Question bank may guide retrieval, but never supply answer prose."""
 import json
 
+import pytest
+
 from rag.bm25_retriever import BM25Retriever
 from rag.qa_anchor import QuestionLawAnchorIndex
 from rag.query_router import QueryRouter
@@ -23,6 +25,7 @@ def test_missing_formal_source_numbers_are_normalized_to_current_official_citati
     assert "congbao.chinhphu.vn" in bll
 
 
+@pytest.mark.local_data
 def test_verified_question_points_to_real_statutory_chunks():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -38,6 +41,14 @@ def test_verified_question_points_to_real_statutory_chunks():
     assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
+def test_specific_fact_moves_its_clause_first_without_dropping_sibling_clauses():
+    question = "Công ty có được buộc người lao động tiếp tục làm việc để trả khoản nợ mà người lao động đang nợ mình không?"
+    rows = QuestionLawAnchorIndex().nominate(question)
+    assert [r['chunk_id'] for r in rows] == [f'VBHN_18_2026#d17-k{i}' for i in (3, 1, 2)]
+
+
+@pytest.mark.local_data
 def test_authorized_capital_rep_suspension_anchor_includes_return_to_work_rule():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -51,6 +62,7 @@ def test_authorized_capital_rep_suspension_anchor_includes_return_to_work_rule()
     assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_termination_allowance_and_representation_anchors_cover_reviewed_clauses():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -67,28 +79,23 @@ def test_termination_allowance_and_representation_anchors_cover_reviewed_clauses
         assert all("answer" not in item and "source" not in item for item in matches)
 
 
-def test_household_owner_social_insurance_anchors_include_2026_threshold_and_overlap_rule():
+@pytest.mark.local_data
+def test_household_owner_anchors_exclude_unscoped_tax_evidence():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
     expected = {
         414: {
             "ND_158_2025#d3-k2-a",
             "ND_158_2025#d3-k2-b",
-            "ND_141_2026#d1-k1",
-            "ND_141_2026#d3",
         },
         415: {
             "ND_158_2025#d3-k2-b",
-            "ND_141_2026#d1-k1",
-            "ND_141_2026#d3",
         },
         417: {
             "VBHN_58_2025#d2-k5-e",
             "ND_158_2025#d3-k2-a",
             "ND_158_2025#d3-k2-b",
             "ND_158_2025#d3-k3-a",
-            "ND_141_2026#d1-k1",
-            "ND_141_2026#d3",
         },
     }
 
@@ -100,15 +107,17 @@ def test_household_owner_social_insurance_anchors_include_2026_threshold_and_ove
         assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_current_bhxh_consolidation_and_second_child_maternity_anchors():
     index = QuestionLawAnchorIndex()
     corpus = [json.loads(line) for line in index.corpus_path.read_text(encoding="utf-8").splitlines()]
     by_id = {item["chunk_id"]: item for item in corpus}
 
     assert by_id["VBHN_58_2025#d1"]["document_no"] == "19/VBHN-VPQH"
-    assert "thủ tục phục hồi" in by_id["VBHN_58_2025#d37-k1"]["content"]
-    assert "vợ sinh con thứ hai" in by_id["VBHN_58_2025#d53-k2-b"]["content"]
-    assert "không giảm tỷ lệ phần trăm hưởng lương hưu" in by_id["VBHN_58_2025#d66-k3"]["content"]
+    assert "thủ tục phục hồi" in by_id["VBHN_58_2025#d37-k1-a"]["content"]
+    assert "thủ tục phục hồi" not in by_id["VBHN_58_2025#d37-k1"]["content"]
+    assert "vợ sinh con thứ hai" in by_id["VBHN_58_2025#d53-k2-c"]["content"]
+    assert "không giảm tỷ lệ phần trăm hưởng lương hưu" in by_id["VBHN_58_2025#d66-k3a"]["content"]
     assert "không được hưởng chế độ nghỉ thai sản khi sinh con thứ hai" in by_id["ND_168_2026#d2-k2"]["content"]
 
     anchors = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -173,6 +182,7 @@ def test_current_bhxh_consolidation_and_second_child_maternity_anchors():
     assert "không quá 05 năm" in answer_531
 
 
+@pytest.mark.local_data
 def test_accident_compensation_anchor_includes_fault_qualification_and_allowance_rule():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -185,6 +195,7 @@ def test_accident_compensation_anchor_includes_fault_qualification_and_allowance
         assert expected <= {item["chunk_id"] for item in matches}
 
 
+@pytest.mark.local_data
 def test_current_penalty_transition_and_workplace_dialogue_anchors_cover_exceptions():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -215,6 +226,7 @@ def test_current_penalty_transition_and_workplace_dialogue_anchors_cover_excepti
         assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_wage_deduction_and_minimum_wage_anchors_cover_reviewed_clauses():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -248,6 +260,7 @@ def test_wage_deduction_and_minimum_wage_anchors_cover_reviewed_clauses():
         assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_overtime_notice_deadline_and_emergency_exception_anchors_are_precise():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -269,6 +282,7 @@ def test_overtime_notice_deadline_and_emergency_exception_anchors_are_precise():
         assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_night_shift_break_anchor_includes_the_minimum_shift_conditions():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -286,6 +300,7 @@ def test_night_shift_break_anchor_includes_the_minimum_shift_conditions():
         assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_material_liability_for_lost_property_uses_article_129_clause_two():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -298,6 +313,7 @@ def test_material_liability_for_lost_property_uses_article_129_clause_two():
         assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_maternity_and_special_worker_anchors_cover_reviewed_exceptions():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -334,6 +350,7 @@ def test_maternity_and_special_worker_anchors_cover_reviewed_exceptions():
         assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_contract_formation_and_pensioner_anchors_cover_exact_rules():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -353,6 +370,7 @@ def test_contract_formation_and_pensioner_anchors_cover_exact_rules():
         assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_internal_rule_registration_anchor_names_the_registered_business_province():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -371,6 +389,7 @@ def test_unrelated_question_does_not_receive_bank_hint():
     assert index.enrich("Tôi bị sếp đấm ở chỗ làm thì làm sao?", []) == []
 
 
+@pytest.mark.local_data
 def test_multicity_foreign_worker_anchor_uses_article_four_first_clause():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -384,6 +403,7 @@ def test_multicity_foreign_worker_anchor_uses_article_four_first_clause():
     assert "trụ sở chính" in first_clause["content"]
 
 
+@pytest.mark.local_data
 def test_strike_notice_anchor_includes_current_commune_level_rule():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -399,6 +419,7 @@ def test_strike_notice_anchor_includes_current_commune_level_rule():
     assert all("answer" not in item and "source" not in item for item in index.nominate(row["question"]))
 
 
+@pytest.mark.local_data
 def test_strike_notice_routes_to_collective_labor_and_retrieves_updated_rule():
     question = "Thời hạn báo trước việc đình công cho người sử dụng lao động và cơ quan nhà nước là bao lâu?"
 
@@ -407,6 +428,7 @@ def test_strike_notice_routes_to_collective_labor_and_retrieves_updated_rule():
     assert any(item["chunk_id"] == "ND_129_2025#d68" for item in hits)
 
 
+@pytest.mark.local_data
 def test_prohibited_strike_place_anchor_points_to_the_official_appendix():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -420,6 +442,7 @@ def test_prohibited_strike_place_anchor_points_to_the_official_appendix():
     assert "TRỰC TIẾP PHỤC VỤ QUỐC PHÒNG, AN NINH" in annex["content"].upper()
 
 
+@pytest.mark.local_data
 def test_serious_work_accident_notice_uses_current_local_authorities():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -437,6 +460,7 @@ def test_serious_work_accident_notice_uses_current_local_authorities():
     assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_postretirement_occupational_disease_anchor_uses_article_46_conditions():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -452,6 +476,7 @@ def test_postretirement_occupational_disease_anchor_uses_article_46_conditions()
     assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_training_before_assignment_anchor_covers_strict_and_general_worker_rules():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -466,6 +491,7 @@ def test_training_before_assignment_anchor_covers_strict_and_general_worker_rule
     assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_foreign_spouse_exemption_anchor_includes_notice_procedure():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -479,6 +505,7 @@ def test_foreign_spouse_exemption_anchor_includes_notice_procedure():
     assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_overseas_service_fee_anchor_includes_cap_and_foreign_payment_offset():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -492,6 +519,7 @@ def test_overseas_service_fee_anchor_includes_cap_and_foreign_payment_offset():
     assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_collaborator_bhxh_anchor_covers_contract_definition_and_part_time_threshold():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -506,6 +534,7 @@ def test_collaborator_bhxh_anchor_covers_contract_definition_and_part_time_thres
     assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_social_insurance_continues_during_overseas_assignment_for_listed_groups():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -516,6 +545,7 @@ def test_social_insurance_continues_during_overseas_assignment_for_listed_groups
     assert "vẫn hưởng tiền lương ở trong nước" in rule["content"]
 
 
+@pytest.mark.local_data
 def test_excess_pension_contribution_anchor_preserves_post_retirement_multiplier():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -528,6 +558,7 @@ def test_excess_pension_contribution_anchor_preserves_post_retirement_multiplier
     assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_voluntary_social_insurance_support_anchor_includes_all_current_rates():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -543,6 +574,7 @@ def test_voluntary_social_insurance_support_anchor_includes_all_current_rates():
     assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_last_unemployment_batch_anchors_cover_current_statutory_clauses():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -566,6 +598,7 @@ def test_last_unemployment_batch_anchors_cover_current_statutory_clauses():
         assert all("answer" not in item and "source" not in item for item in matches)
 
 
+@pytest.mark.local_data
 def test_current_worker_registration_and_payroll_anchors_use_exact_clauses():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -603,6 +636,7 @@ def test_current_worker_registration_and_payroll_anchors_use_exact_clauses():
     assert "tiền mặt hoặc chuyển vào tài khoản cá nhân" in answer_568
 
 
+@pytest.mark.local_data
 def test_current_overtime_and_health_exam_anchors_use_correct_clauses():
     index = QuestionLawAnchorIndex()
     rows = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -628,6 +662,7 @@ def test_current_overtime_and_health_exam_anchors_use_correct_clauses():
     assert "khoản 9 Điều 58" in answer_587
 
 
+@pytest.mark.local_data
 def test_minor_work_union_bargaining_and_strike_anchors_use_current_precise_clauses():
     index = QuestionLawAnchorIndex()
     anchors = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -689,6 +724,7 @@ def test_minor_work_union_bargaining_and_strike_anchors_use_current_precise_clau
     assert "tranh chấp lao động tập thể về lợi ích" in answers[633]
 
 
+@pytest.mark.local_data
 def test_accident_investigation_question_38_uses_the_right_investigating_level():
     index = QuestionLawAnchorIndex()
     anchors = [json.loads(line) for line in index.anchor_path.read_text(encoding="utf-8").splitlines()]
@@ -714,6 +750,7 @@ def test_accident_investigation_question_38_uses_the_right_investigating_level()
     assert "điểm c khoản 1 Điều 34" in row["source"]
 
 
+@pytest.mark.local_data
 def test_latest_sheet_fixes_keep_precise_law_clauses_and_qualifications():
     index = QuestionLawAnchorIndex()
     anchors = {
@@ -733,7 +770,7 @@ def test_latest_sheet_fixes_keep_precise_law_clauses_and_qualifications():
         401: {"VBHN_18_2026#d37-k3"},
         481: {"VBHN_58_2025#d68-k1", "VBHN_58_2025#d68-k2"},
         591: {"ND_145_2020#d66-k2"},
-        972: {"ND_158_2025#d3-k3-a", "ND_141_2026#d1-k1"},
+        972: {"ND_158_2025#d3-k3-a"},
         984: {"VBHN_58_2025#d59-k1"},
     }
     for sheet_row, chunk_ids in expected.items():
@@ -749,6 +786,6 @@ def test_latest_sheet_fixes_keep_precise_law_clauses_and_qualifications():
     assert "19/VBHN-VPQH" in answers[480]["source"]
     assert "02 lần" in answers[481]["answer"]
     assert "Khoản 2 Điều 66" in answers[591]["source"]
-    assert "01 tỷ đồng" in answers[972]["answer"]
+    assert answers[972]["training_eligible"] is False
     assert "không đóng" in answers[972]["answer"].lower()
     assert "chỉ áp dụng" in answers[984]["answer"]

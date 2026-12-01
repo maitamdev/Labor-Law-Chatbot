@@ -1,6 +1,5 @@
 // Actual PostgreSQL RLS/PLpgSQL tests in an ephemeral PGlite database.
-// Install dev dependency: npm install --prefix storage/test_tools @electric-sql/pglite
-import {PGlite} from '../storage/test_tools/node_modules/@electric-sql/pglite/dist/index.js';
+import {PGlite} from '@electric-sql/pglite';
 import {readFile} from 'node:fs/promises';
 import assert from 'node:assert/strict';
 
@@ -89,6 +88,8 @@ await test('only administrators can delete private legal files',async()=>{
 await test('user cannot restore arbitrary business data',async()=>{await as('bob');await denied(`select restore_business_metadata('{"format":"vietlabor-business-v1","documents":[]}'::jsonb)`);});
 await db.exec('reset role');
 await db.exec(await readFile(new URL('../supabase/migrations/202610240003_privacy_permissions.sql',import.meta.url),'utf8'));
+await db.exec(await readFile(new URL('../supabase/migrations/202610240004_conversation_version_and_bootstrap.sql',import.meta.url),'utf8'));
+await db.exec(await readFile(new URL('../supabase/migrations/202612010001_conversation_conflicts.sql',import.meta.url),'utf8'));
 // Seed the designated permission as database owner, never through a user RPC.
 await db.query(`insert into admin_capabilities(admin_id,manage_administrators) values($1,true)`,[ids.admin]);
 await test('ordinary admin cannot promote, lock an admin, invite or assign capabilities',async()=>{
@@ -160,6 +161,48 @@ await test('stale browser cannot resurrect erased history',async()=>{
 });
 await test('guest cannot use privacy or administrator permission RPCs',async()=>{
   await as('anon');for(const sql of ['select my_admin_permissions()','select my_feedback()','select delete_my_conversations()']) await denied(sql);
+});
+await test('a stale append cannot restore a removed message or a deleted conversation', async () => {
+  await as('bob');
+  const generation = Number((await db.query('select my_history_version() as v')).rows[0].v);
+  const save = (items, deleted = []) => db.query('select save_my_conversations($1,$2,$3)',
+    [JSON.stringify(items), deleted, generation]);
+  const original = {id:'revision-test',messages:[{id:'keep'},{id:'remove'}]};
+  await save([{...original, _expected_version:0}]);
+  await save([{...original, messages:[{id:'keep'}], _expected_version:1, _removed_msg_ids:['remove']}]);
+  await assert.rejects(() => save([{...original, _expected_version:1}]), /conversation changed/);
+  const {rows} = await db.query('select payload,version from conversations where id=$1', [original.id]);
+  assert.deepEqual(rows[0].payload.messages,[{id:'keep'}]);
+  assert.equal(rows[0].payload._expected_version, undefined);
+  assert.equal(Number(rows[0].version), 2);
+  await save([], [original.id]);
+  await assert.rejects(() => save([{...original, _expected_version:2}]), /conversation changed/);
+  assert.equal((await db.query('select id from conversations where id=$1',[original.id])).rows.length,0);
+});
+await test('multi-conversation saves roll back as a unit on a version conflict', async () => {
+  await as('bob');
+  const generation = (await db.query('select my_history_version() as v')).rows[0].v;
+  const changes = [{id:'fresh-first',messages:[],_expected_version:0},{id:'missing-second',messages:[],_expected_version:4}];
+  await assert.rejects(() => db.query('select save_my_conversations($1,$2,$3)',[JSON.stringify(changes),[],generation]), /conversation changed/);
+  assert.equal((await db.query("select id from conversations where id='fresh-first'")).rows.length,0);
+  await denied('select save_my_conversations_merged($1,$2,$3)', ['[]',[],generation]);
+});
+await test('legacy Vietnamese message removal matches the client while preserving other messages', async () => {
+  await db.exec('reset role');
+  const messages = [{role:'user',content:'Đổi ca'}, {id:' retained ', content:'unchanged'}];
+  const {rows} = await db.query('select public.merge_conversation_messages($1,$2,$3) as messages',
+    [JSON.stringify(messages), '[]', JSON.stringify(['user||a338afe05cde6d423d4bce194013d723'])]);
+  assert.deepEqual(rows[0].messages, [messages[1]]);
+});
+await test('documented first admin bootstrap is atomic and checks verified active identity', async () => {
+  await db.exec('reset role');
+  const template = await readFile(new URL('../supabase/bootstrap_admin.sql', import.meta.url), 'utf8');
+  await db.exec('delete from public.admin_capabilities');
+  await assert.rejects(() => db.exec(template.replace('UUID_DA_XAC_MINH', '00000000-0000-0000-0000-000000000099')));
+  await db.exec(template.replace('UUID_DA_XAC_MINH', ids.bob));
+  assert.equal((await db.query('select manage_administrators from public.admin_capabilities where admin_id=$1', [ids.bob])).rows[0].manage_administrators, true);
+  await assert.rejects(() => db.exec(template.replace('UUID_DA_XAC_MINH', ids.alice)));
+  assert.equal((await db.query("select count(*)::int as n from public.admin_audit where action='administrator.bootstrap'")).rows[0].n, 1);
 });
 console.log(`${passed} PostgreSQL security checks passed.`);
 await db.close();

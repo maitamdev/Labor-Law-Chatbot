@@ -80,6 +80,8 @@ def test_follow_up_turns_bypass_cache():
     {"is_fully_grounded": False},
     {"unresolved_issue_ids": ["issue_2"]},
     {"is_smalltalk": True},
+    {"abstain": True},
+    {"phantom_citations": ["Điều 999"]},
 ])
 def test_non_final_answers_are_not_cached(override):
     _CountingService({**GROUNDED, **override}).ask("Câu hỏi X?")

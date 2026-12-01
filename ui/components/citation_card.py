@@ -7,49 +7,52 @@ from __future__ import annotations
 
 import html
 from typing import Any, Dict
-from urllib.parse import urlparse
 
 import streamlit as st
 
+from config.citation_sources import citation_links, official_url
 from ui.utils.formatting import format_provision_badge
 
-OFFICIAL_SOURCE_HOSTS = {
-    "vanban.chinhphu.vn",
-    "datafiles.chinhphu.vn",
-    "congbao.chinhphu.vn",
-    "congbaocdn.chinhphu.vn",
-    "vbpl.vn",
-    "vbpl-bientap-gateway.moj.gov.vn",
-    "moha.gov.vn",
-    "thuvienphapluat.vn",
-    "www.thuvienphapluat.vn",
-}
+
+def visible_citations(data: dict) -> list[dict]:
+    """Keep verified answers visible while a sibling question awaits clarification."""
+    citations = data.get("citations") or []
+    if not data.get("needs_clarification") or (data.get("evidence_coverage") or {}).get("complete_provisions"):
+        return citations
+    unresolved = set(data.get("unresolved_issue_ids") or [])
+    verified = (data.get("evidence_coverage") or {}).get("verified_sources_by_issue") or {}
+    grounded = set()
+    for finding in data.get("findings") or []:
+        owner = finding.get("issue_id")
+        ids = {c["chunk_id"] for c in finding.get("citations") or [] if c.get("chunk_id")}
+        if owner and finding.get("grounding_status") == "grounded" and owner not in unresolved:
+            grounded.update(ids)
+        elif owner and finding.get("grounding_status") == "partial":
+            grounded.update(ids.intersection(verified.get(owner, ())))
+    return [c for c in citations if c.get("chunk_id") in grounded]
 
 
-def _safe_official_url(value: Any) -> str:
-    """Allows only HTTPS links to the configured official legal sources."""
-    raw = str(value or "").strip()
-    try:
-        parsed = urlparse(raw)
-    except ValueError:
-        return ""
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in OFFICIAL_SOURCE_HOSTS:
-        return ""
-    return raw
+_safe_official_url = official_url
+
+
+def displayed_links(citation: dict) -> tuple[str, str]:
+    # Stored conversations can carry links from older editions of the application.
+    cid = str(citation.get("chunk_id") or "")
+    doc_id = str(citation.get("doc_id") or cid.partition("#")[0])
+    return citation_links(doc_id, str(citation.get("document_number") or ""),
+                          citation.get("article") or citation.get("article_number"), citation.get("source_url"))
 
 
 def render_citation_card(citation: Dict[str, Any], key_prefix: str = "") -> None:
     """Renders a clean, compact statutory citation card with 'Xem căn cứ' expander."""
-    doc_title = str(citation.get("document_title") or "Bộ luật Lao động 2019")
+    doc_title = str(citation.get("document_title") or "Văn bản pháp luật")
     doc_number = str(citation.get("document_number") or "")
     article = str(citation.get("article") or "")
     clause = str(citation.get("clause") or "")
     point = str(citation.get("point") or "")
     article_title = str(citation.get("article_title") or "")
     excerpt = str(citation.get("excerpt") or "")
-    source_url = _safe_official_url(citation.get("source_url"))
-    deep_link_url = _safe_official_url(citation.get("deep_link_url"))
+    source_url, deep_link_url = displayed_links(citation)
 
     provision_badge = html.escape(format_provision_badge(article, clause, point))
     safe_doc_title = html.escape(doc_title)
@@ -77,7 +80,7 @@ def render_citation_card(citation: Dict[str, Any], key_prefix: str = "") -> None
         if doc_number:
             st.markdown(f"**Văn bản số:** `{doc_number}`")
         if article_title:
-            st.markdown(f"**Điều:** {article} ({article_title})")
+            st.markdown(f"**{format_provision_badge(article)}** ({article_title})")
         if clause or point:
             sub = []
             if clause:
@@ -94,19 +97,17 @@ def render_citation_card(citation: Dict[str, Any], key_prefix: str = "") -> None
             """, unsafe_allow_html=True)
 
         # Dual Navigation Action Buttons
-        art_label = f"Điều {article}" if article else "Điều khoản"
         actions = []
         if deep_link_url:
-            btn_title = f"Mở {art_label} (Tự cuộn tới Điều) ↗" if "#dieu_" in deep_link_url else f"Mở {safe_doc_title} (HTML) ↗"
             actions.append(f"""
             <a href="{html.escape(deep_link_url, quote=True)}" target="_blank" rel="noopener noreferrer" class="citation-btn-primary">
-                🎯 {btn_title}
+                Mở đúng trang PDF ↗
             </a>
             """)
         if source_url:
             actions.append(f"""
             <a href="{html.escape(source_url, quote=True)}" target="_blank" rel="noopener noreferrer" class="citation-btn-secondary">
-                🏛️ Công Báo Chính Phủ ↗
+                Mở nguồn văn bản ↗
             </a>
             """)
 

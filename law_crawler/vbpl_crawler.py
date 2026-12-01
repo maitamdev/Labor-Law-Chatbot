@@ -49,7 +49,8 @@ def build_resilient_session(max_workers: int = MAX_WORKERS) -> requests.Session:
         max_retries=retry_strategy,
     )
     session = requests.Session()
-    session.mount("http://", adapter)
+    # Reject plaintext URLs, including HTTPS redirects that downgrade transport.
+    session.adapters.pop("http://", None)
     session.mount("https://", adapter)
     session.headers.update({
         "User-Agent": USER_AGENT,
@@ -109,6 +110,8 @@ class VBPLCrawler:
             Dictionary containing document metadata and extracted plain-text content.
         """
         clean_id = str(item_id).strip()
+        if not re.fullmatch(r"[0-9]{1,20}", clean_id):
+            raise ValueError("ItemID must contain 1–20 ASCII digits.")
         safe_name = re.sub(r"[^\w\-_]", "_", doc_name.strip())[:50]
         filename = f"{clean_id}_{safe_name}.json" if safe_name else f"{clean_id}.json"
         filepath = self.output_folder / filename

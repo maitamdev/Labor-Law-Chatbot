@@ -47,7 +47,6 @@ svg { display:block; width:21px; height:21px; flex-shrink:0; stroke-width:1.7; }
 .avatar.small { width:36px; height:36px; font-size:13px; }
 .avatar.pale { background:#f7eedd; color:#8b6121; }
 .avatar.large { width:68px; height:68px; font-size:24px; }
-.avatar.extra { width:78px; height:78px; font-size:25px; }
 .admin-app { min-height:100dvh; background:var(--canvas); }
 .admin-sidebar { position:fixed; inset:0 auto 0 0; z-index:30; display:flex; flex-direction:column; width:266px; padding:23px 12px 21px; background:var(--sidebar); border-right:1px solid var(--line); overflow-y:auto; }
 .admin-sidebar .demo-brand { padding:0 12px; margin-bottom:30px; }
@@ -242,9 +241,6 @@ input::placeholder,textarea::placeholder { color:#9aa3af; }
 .profile-main { max-width:920px; margin:36px auto; padding:0 24px; }
 .profile-page[data-account-view="account-password"] .profile-main,.profile-page[data-account-view="account-recovery"] .profile-main { max-width:590px; margin-top:58px; }
 .profile-main .panel-head { padding-top:24px; }
-.profile-person { display:flex; align-items:center; gap:20px; padding:0 24px 25px; }
-.profile-person h2 { font-size:21px; margin-bottom:8px; }
-.profile-person p { margin-bottom:9px; font-size:13px; color:#756b63; }
 .profile-footer { display:flex; align-items:center; justify-content:space-between; gap:20px; color:#85776a; font-size:11px; padding:0 3px; }
 .account-success { text-align:center; padding:65px 22px; }
 .account-success>svg { width:48px; height:48px; margin:0 auto 23px; color:#48885a; }
@@ -266,7 +262,7 @@ input::placeholder,textarea::placeholder { color:#9aa3af; }
 .portal-progress,.portal-client-error { position:fixed; z-index:90; right:24px; bottom:24px; max-width:440px; padding:14px 19px; border-radius:10px; background:#473c35; box-shadow:0 6px 28px #25152a25; color:#fffaf0; font-size:13px; line-height:1.7; }
 .portal-progress::before { content:""; display:inline-block; width:13px; height:13px; margin-right:11px; border:2px solid #ffffff45; border-top-color:#fff; border-radius:50%; vertical-align:-2px; animation:portal-spin .7s linear infinite; }
 .portal-client-error { background:#A5121B; }
-.person small,.document-name small,.task-row small,.chart-caption,.chart-column>small,.chart-empty span,.pagination,.compact-stats span,.feedback-item>small,.feedback-item>div,.setting-row p,.portal-dialog header p,.portal-confirm p,.profile-person p,.profile-footer,.prototype-foot,.record-id { color:#756b63; }
+.person small,.document-name small,.task-row small,.chart-caption,.chart-column>small,.chart-empty span,.pagination,.compact-stats span,.feedback-item>small,.feedback-item>div,.setting-row p,.portal-dialog header p,.portal-confirm p,.profile-footer,.prototype-foot,.record-id { color:#756b63; }
 
 @keyframes portal-spin { to { transform:rotate(360deg); } }
 @media(min-width:1700px) { .admin-content { padding-top:32px; } .metric { padding:23px; } }
@@ -380,9 +376,6 @@ input::placeholder,textarea::placeholder { color:#9aa3af; }
   .profile-header .brand-symbol { width:34px; }
   .profile-header .btn { font-size:11px; min-height:36px; padding:8px 11px; }
   .profile-main { margin:26px auto; padding:0 17px; }
-  .profile-person { padding:0 18px 23px; gap:15px; }
-  .profile-person h2 { font-size:18px; }
-  .profile-person p { font-size:11px; }
   .profile-footer { align-items:flex-start; }
   .account-success { padding:40px 5px; }
   .account-success h1 { font-size:26px; }

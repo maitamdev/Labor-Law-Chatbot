@@ -2,6 +2,8 @@
 from types import SimpleNamespace
 from typing import Any, Dict
 
+import pytest
+
 from rag.case_analyzer import CaseAnalyzer
 from rag.context_builder import ContextBuilder
 from rag.evidence_completeness import EvidenceCompletenessGate
@@ -127,6 +129,15 @@ def test_boss_assault_is_workplace_violence_not_employee_discipline():
     ]
 
 
+def test_violence_requires_physical_action_by_the_workplace_actor():
+    for wording in ("Sếp đánh giá nhân viên theo tiêu chí nào?", "Chủ xưởng khai thác đá phải bảo vệ công nhân thế nào?",
+                    "Quản lý đánh máy hợp đồng cho tôi được không?", "Giám đốc bị nhân viên đánh thì sao?"):
+        assert "WORKPLACE_VIOLENCE" not in detect_legal_events(wording)
+    for wording in ("Tôi bị sếp đánh.", "Trưởng ca vừa tát vào mặt tôi.", "Tôi bị hành hung bởi giám đốc."):
+        assert "WORKPLACE_VIOLENCE" in detect_legal_events(wording)
+
+
+@pytest.mark.local_data
 def test_context_builder_replaces_discipline_noise_for_workplace_violence():
     builder = ContextBuilder()
     context = builder.build_context(
@@ -221,6 +232,7 @@ def test_contract_signing_timing_does_not_capture_expired_contract_renewal():
         assert "CONTRACT_SIGNING_TIMING" not in detect_legal_events(query), query
 
 
+@pytest.mark.local_data
 def test_context_builder_replaces_article_20_with_contract_signing_rules():
     builder = ContextBuilder()
     context = builder.build_context(
@@ -265,7 +277,9 @@ def test_deterministic_guard_answers_work_before_signing_completely():
     )
 
     assert changed is True
-    assert "không được" in finding.finding
+    assert "chưa giao kết bằng bất kỳ hình thức nào" in finding.finding
+    assert "không đúng quy định" in finding.finding
+    assert "không đủ để kết luận" in finding.finding
     assert "trước khi nhận người lao động" in finding.finding
     assert "dưới 01 tháng" in finding.finding
     assert "Điều 20" not in finding.finding
@@ -300,6 +314,7 @@ def test_information_duty_question_is_not_misrouted_to_contract_principles():
         assert "CONTRACT_FORMATION_PRINCIPLES" not in detect_legal_events(query), query
 
 
+@pytest.mark.local_data
 def test_context_builder_purges_article_16_from_principles_question():
     builder = ContextBuilder()
     context = builder.build_context(
@@ -336,7 +351,7 @@ def test_deterministic_guard_answers_contract_formation_principles():
     assert changed is True
     assert "tự nguyện, bình đẳng, thiện chí, hợp tác và trung thực" in finding.finding
     assert "không được trái pháp luật" in finding.finding
-    assert "là một vấn đề pháp lý khác" in finding.finding
+    assert "cung cấp thông tin" not in finding.finding
     assert finding.supporting_chunk_ids == evidence
 
 
@@ -357,6 +372,7 @@ def test_de_facto_contract_litigation_gets_procedure_role_without_overtime_noise
     assert "OVERTIME_CONSENT" not in issues[0].required_evidence_roles
 
 
+@pytest.mark.local_data
 def test_context_builder_purges_irrelevant_overtime_and_wage_chunks_from_de_facto_issue():
     builder = ContextBuilder()
     def get(cid):
@@ -477,6 +493,24 @@ def test_output_validator_keeps_citations_owned_by_each_issue_and_blocks_cross_u
     assert "dùng nhầm căn cứ" in result.legal_findings[1].finding
     assert "E1" in result.rejected_chunk_ids
     assert result.is_fully_grounded is False
+
+
+def test_unused_owned_clauses_are_not_presented_as_citations_for_a_supported_claim():
+    blocks = [
+        EvidenceBlock("E1", "law#d14-k1", "45/2019/QH14", "Bộ luật Lao động", article_number=14),
+        EvidenceBlock("E2", "law#d18-k2", "45/2019/QH14", "Bộ luật Lao động", article_number=18),
+    ]
+    mapper = EvidenceMapper()
+    mapper.register_blocks(blocks)
+    registry = {b.chunk_id: {"chunk_id": b.chunk_id, "document_no": b.document_no, "article_number": b.article_number}
+                for b in blocks}
+    claim = "Người lao động và người sử dụng lao động mỗi bên giữ một bản [E1]."
+    answer = LegalAnswer(answer=claim, evidence_ids=["E1"],
+                         findings=[LegalFinding(issue_id="issue_1", finding=claim, evidence_ids=["E1"])])
+    result = OutputValidator().validate_and_format(answer, set(registry), registry, evidence_mapper=mapper,
+                                                   locked_chunk_ids=list(registry), issue_evidence_map={"issue_1": list(registry)})
+    assert result.cited_chunk_ids == ["law#d14-k1"]
+    assert result.legal_findings[0].supporting_chunk_ids == result.cited_chunk_ids
 
 
 def test_output_validator_suppresses_unsupported_issue_conclusion():

@@ -4,15 +4,68 @@ export default function(component) {
     if (!parentElement || !data || typeof data.markup !== 'string') {
       return () => {};
     }
+    const browser = typeof data.browser_view === 'string' ? browserSession(data.browser_view) : null;
+    const esc = value => String(value ?? '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     let mount = parentElement.querySelector('.vl-mount');
     if (!mount) {
       mount = document.createElement('div');
       mount.className = 'vl-mount';
       parentElement.appendChild(mount);
     }
-    const oldInput = mount.querySelector('#vl-question');
-    const previousDraft = oldInput ? oldInput.value : '';
-    const oldConversation = mount.dataset ? mount.dataset.conversation : '';
+    const oldApp = mount.querySelector('.vl-app');
+    const oldView = oldApp?.dataset?.view || '';
+    const oldConversation = mount.dataset ? (mount.dataset.conversation || '') : '';
+    const nextConversation = data.conversation_id || '';
+    const sameConversation = Boolean(oldApp) && oldConversation === nextConversation;
+    const historyWasOpen = sameConversation && oldApp.querySelector('.info-dialog[open][data-history]');
+    const previousDrafts = {};
+    mount.querySelectorAll('.composer textarea').forEach((ta, idx) => {
+      const key = ta.id || `composer_${idx}`;
+      if (ta.value) previousDrafts[key] = ta.value;
+    });
+    const oldActiveTextarea = oldView
+      ? mount.querySelector(`.view-pane[data-pane="${CSS.escape(oldView)}"] .composer textarea`)
+      : null;
+    const oldInput = oldActiveTextarea || mount.querySelector('#vl-question') || mount.querySelector('.composer textarea');
+    const previousDraft = oldInput ? oldInput.value : (Object.values(previousDrafts)[0] || '');
+    const getDetailsKey = (el, idx) => {
+      const msgId = el.closest('[data-msg-id]')?.dataset?.msgId || '';
+      const pane = el.closest('.view-pane')?.dataset?.pane || '';
+      const cls = el.className || '';
+      const summary = (el.querySelector('summary')?.textContent || '').trim().slice(0, 160);
+      return `${pane}|${msgId}|${cls}|${summary || idx}`;
+    };
+    const detailsState = new Map();
+    if (oldApp) {
+      oldApp.querySelectorAll('details').forEach((el, idx) => {
+        if (el.closest('.message-feed') && !sameConversation) return;
+        detailsState.set(getDetailsKey(el, idx), Boolean(el.open));
+      });
+    }
+    const oldMsgCount = oldApp ? oldApp.querySelectorAll('.user-message, .assistant-message').length : 0;
+    const oldBusy = Boolean(oldApp && oldApp.dataset?.busy === 'true');
+    const oldFeedEl = oldApp?.querySelector('.message-feed');
+    const oldFeedScroll = oldFeedEl ? (() => {
+      const scrollTop = oldFeedEl.scrollTop || 0;
+      const scrollHeight = oldFeedEl.scrollHeight || 0;
+      const clientHeight = oldFeedEl.clientHeight || 0;
+      const atBottom = scrollHeight > 0
+        ? (scrollHeight - scrollTop - clientHeight) <= 48
+        : scrollTop === 0;
+      return {scrollTop, scrollHeight, clientHeight, atBottom};
+    })() : null;
+    const savedScrolls = new Map();
+    if (oldApp) {
+      ['.left-navigation', '.sidebar-conv-list', '.right-panel', '.center-panel'].forEach(sel => {
+        const el = oldApp.querySelector(sel);
+        if (el && el.scrollTop) savedScrolls.set(sel, el.scrollTop);
+      });
+      oldApp.querySelectorAll('.view-pane[data-pane]').forEach(pane => {
+        if (pane.scrollTop) savedScrolls.set(`.view-pane[data-pane="${pane.dataset.pane}"]`, pane.scrollTop);
+      });
+    }
     const oldAuthDialog = mount.querySelector('.auth-dialog');
     const oldAuthOpen = Boolean(oldAuthDialog?.open);
     const oldAuthMode = oldAuthDialog?.dataset.mode || 'login';
@@ -21,11 +74,24 @@ export default function(component) {
     // Markup is constructed and escaped by the server. User text is never
     // concatenated into DOM markup here.
     mount.innerHTML = data.markup;
-    mount.dataset.conversation = data.conversation_id || '';
+    mount.dataset.conversation = nextConversation;
     const app = mount.querySelector('.vl-app');
     if (!app) {
       return () => {};
     }
+    if (detailsState.size > 0) {
+      app.querySelectorAll('details').forEach((el, idx) => {
+        if (el.closest('.message-feed') && !sameConversation) return;
+        const key = getDetailsKey(el, idx);
+        if (detailsState.has(key)) {
+          el.open = detailsState.get(key);
+        }
+      });
+    }
+    savedScrolls.forEach((top, sel) => {
+      const el = app.querySelector(sel);
+      if (el) el.scrollTop = top;
+    });
     const showView = view => {
       app.dataset.view = view;
       app.querySelectorAll('.nav-item').forEach(button => {
@@ -64,6 +130,10 @@ export default function(component) {
     let actionSeq = 0;
     const emit = action => {
       if (!action || typeof action !== 'object') return;
+      if (browser && action.type === 'logout') {
+        browser.submit('logout').catch(() => toast('Chưa thể đăng xuất. Vui lòng thử lại.'));
+        return;
+      }
       if (action.type === 'query') {
         if (sent || busy) return;
         sent = true;
@@ -138,7 +208,7 @@ export default function(component) {
       authDialog.querySelector('[name="username"]').focus();
     };
     const closeAuth = () => { if (authDialog?.open && !authPending) authDialog.close(); };
-    const onAuthSubmit = event => {
+    const onAuthSubmit = async event => {
       event.preventDefault();
       if (authPending || busy) return;
       const username = authForm.elements.username.value.trim();
@@ -153,9 +223,20 @@ export default function(component) {
       authPending = true;
       authForm.querySelector('.auth-submit').disabled = true;
       authForm.querySelectorAll('.auth-submit span').forEach(node => { node.textContent = 'Đang xử lý…'; });
-      emit({type:'auth_submit', mode, username, password, confirm_password:confirm,full_name:authForm.elements.full_name.value});
       authForm.elements.password.value = '';
       authForm.elements.confirm_password.value = '';
+      if (browser && mode === 'login') {
+        try {
+          await browser.submit('login', {username, password});
+        } catch (error) {
+          authPending = false;
+          authForm.querySelector('.auth-submit').disabled = false;
+          setAuthMode('login');
+          showAuthError(error.message || 'Chưa thể đăng nhập. Vui lòng thử lại.');
+        }
+        return;
+      }
+      emit({type:'auth_submit', mode, username, password, confirm_password:confirm,full_name:authForm.elements.full_name.value});
     };
     const onAuthBackdrop = event => {
       if (event.target !== authDialog) return;
@@ -176,7 +257,8 @@ export default function(component) {
         }
       }
     }
-  // Auto-scroll message-feed internally to latest message
+  // Auto-scroll message-feed internally to latest message while preserving manual scroll-up
+  const scrollTimers = [];
   const scrollToLatest = (smooth = true) => {
     try {
       const feed = app.querySelector('.message-feed');
@@ -190,98 +272,37 @@ export default function(component) {
       } catch (_) {}
     }
   };
-  if (app.dataset.view === 'chat') {
-    setTimeout(() => scrollToLatest(false), 40);
-    setTimeout(() => scrollToLatest(false), 150);
+  const scheduleScroll = (smooth, delay) => {
+    scrollTimers.push(setTimeout(() => scrollToLatest(smooth), delay));
+  };
+  const feedEl = app.querySelector('.message-feed');
+  const newMsgCount = app.querySelectorAll('.user-message, .assistant-message').length;
+  const hasNewActivity = !sameConversation || newMsgCount > oldMsgCount || (busy && !oldBusy);
+  const preserveManualScroll = Boolean(
+    sameConversation && oldFeedScroll && (!oldFeedScroll.atBottom || !hasNewActivity)
+  );
+  if (preserveManualScroll && feedEl) {
+    feedEl.scrollTop = oldFeedScroll.scrollTop;
+  } else if (app.dataset.view === 'chat') {
+    scheduleScroll(false, 40);
+    scheduleScroll(false, 150);
   }
 
-  // Progressive Typewriter streaming reveal for newly generated assistant messages
-  let typeTimer;
-  try {
-    const typingTarget = app.querySelector('.assistant-message[data-typing="true"]');
-    if (typingTarget) {
-      const mdContainer = typingTarget.querySelector('.answer-markdown');
-      if (mdContainer) {
-        // Find all non-empty text nodes in the already-rendered DOM tree
-        const whatToShow = (typeof NodeFilter !== 'undefined' && NodeFilter.SHOW_TEXT) ? NodeFilter.SHOW_TEXT : 4;
-        const walker = document.createTreeWalker(mdContainer, whatToShow, null, false);
-        const textNodes = [];
-        let textNode;
-        while ((textNode = walker.nextNode())) {
-          if (textNode.nodeValue && textNode.nodeValue.length > 0) {
-            textNodes.push({ node: textNode, fullText: textNode.nodeValue });
-            textNode.nodeValue = '';
-          }
-        }
+  // Responses are already complete and validated. Show all text immediately;
+  // replaying it character by character adds minutes to long legal quotations.
+  app.querySelectorAll('.assistant-message[data-typing]').forEach(message => {
+    message.classList.remove('is-typing');
+    message.removeAttribute('data-typing');
+  });
 
-        if (textNodes.length > 0) {
-          typingTarget.classList.add('is-typing');
-          const cursor = document.createElement('span');
-          cursor.className = 'typing-cursor';
-
-          let nodeIdx = 0;
-          let charIdx = 0;
-          let finished = false;
-
-          const finishTyping = () => {
-            if (finished) return;
-            finished = true;
-            if (typeTimer) clearInterval(typeTimer);
-            for (let i = 0; i < textNodes.length; i++) {
-              try { textNodes[i].node.nodeValue = textNodes[i].fullText; } catch (_) {}
-            }
-            try { if (cursor.parentNode) cursor.remove(); } catch (_) {}
-            typingTarget.classList.remove('is-typing');
-            typingTarget.removeAttribute('data-typing');
-            scrollToLatest(true);
-          };
-
-          // Click anywhere on message to immediately reveal all text
-          typingTarget.addEventListener('click', finishTyping, { once: true });
-
-          typeTimer = setInterval(() => {
-            try {
-              if (nodeIdx >= textNodes.length) {
-                finishTyping();
-                return;
-              }
-
-              const cur = textNodes[nodeIdx];
-              if (cur && cur.node && cur.node.parentNode && cursor.parentNode !== cur.node.parentNode) {
-                cur.node.parentNode.insertBefore(cursor, cur.node.nextSibling);
-              }
-
-              // Progressive reveal: 3-5 chars per tick gives smooth natural typewriter speed (~200 chars/s)
-              const step = Math.min(4, cur.fullText.length - charIdx);
-              charIdx += step;
-              cur.node.nodeValue = cur.fullText.slice(0, charIdx);
-
-              scrollToLatest(false);
-
-              if (charIdx >= cur.fullText.length) {
-                nodeIdx++;
-                charIdx = 0;
-              }
-            } catch (_) {
-              finishTyping();
-            }
-          }, 16);
-        } else {
-          typingTarget.classList.remove('is-typing');
-          typingTarget.removeAttribute('data-typing');
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('[VietLaborAI] Typewriter initialization error:', err);
-  }
-
-  // Dynamic progress cycling while assistant is busy
+  // Dynamic progress cycling while assistant is busy (unless backend supplies live stage)
   let thinkingTimer;
   if (busy) {
-    setTimeout(() => scrollToLatest(true), 150);
+    if (!preserveManualScroll) {
+      scheduleScroll(true, 150);
+    }
     const thinkingText = app.querySelector('#vl-thinking-text');
-    if (thinkingText) {
+    if (thinkingText && !thinkingText.dataset.stage) {
       const steps = [
         "Đang tra cứu cơ sở dữ liệu pháp luật lao động...",
         "Đang phân tích và đối soát căn cứ pháp lý...",
@@ -291,7 +312,7 @@ export default function(component) {
       let stepIdx = 0;
       thinkingTimer = setInterval(() => {
         stepIdx = (stepIdx + 1) % steps.length;
-        if (thinkingText && app.contains(thinkingText)) {
+        if (thinkingText && app.contains(thinkingText) && !thinkingText.dataset.stage) {
           thinkingText.textContent = steps[stepIdx];
         } else {
           clearInterval(thinkingTimer);
@@ -308,6 +329,7 @@ export default function(component) {
 
   const draftKey = 'vietlaborai-draft:' + data.conversation_id;
   const composers = app.querySelectorAll('.composer');
+  const attachmentCleanups = [];
 
   composers.forEach(form => {
     const input = form.querySelector('#vl-question') || form.querySelector('textarea');
@@ -320,11 +342,22 @@ export default function(component) {
     const previewRemove = form.querySelector('.preview-remove');
 
     let formAttachment = null;
+    let activeReader = null;
+    let attachmentRevision = 0;
+    let disposed = false;
+    const cancelRead = () => {
+      attachmentRevision++;
+      const reader = activeReader;
+      activeReader = null;
+      if (reader && reader.readyState === 1) reader.abort();
+    };
+    attachmentCleanups.push(() => { disposed = true; cancelRead(); formAttachment = null; });
 
     if (input) {
       try {
-        if (oldConversation === data.conversation_id && previousDraft) {
-          input.value = previousDraft;
+        const specificDraft = input.id ? previousDrafts[input.id] : '';
+        if (sameConversation && (specificDraft || previousDraft)) {
+          input.value = specificDraft || previousDraft;
         } else {
           input.value = sessionStorage.getItem(draftKey) || '';
         }
@@ -339,6 +372,10 @@ export default function(component) {
 
       const submit = event => {
         if (event) event.preventDefault();
+        if (activeReader) {
+          toast('Đang đọc tệp đính kèm. Vui lòng chờ trước khi gửi.');
+          return;
+        }
         const text = input.value.trim();
         const att = formAttachment;
         if ((!text && !att) || sent || busy) {
@@ -381,6 +418,9 @@ export default function(component) {
       fileInput.addEventListener('change', () => {
         const file = fileInput.files && fileInput.files[0];
         if (!file) return;
+        cancelRead();
+        formAttachment = null;
+        if (bar) bar.style.display = 'none';
 
         if (file.size > 15 * 1024 * 1024) {
           toast('Tệp đính kèm vượt quá giới hạn 15MB. Vui lòng chọn tệp nhỏ hơn.');
@@ -399,7 +439,15 @@ export default function(component) {
         }
 
         const reader = new FileReader();
+        activeReader = reader;
+        if (previewName) previewName.textContent = file.name;
+        if (previewSize) previewSize.textContent = 'Đang đọc tệp…';
+        if (bar) bar.style.display = 'block';
+        const revision = attachmentRevision;
+        const isCurrent = () => !disposed && revision === attachmentRevision && activeReader === reader;
         reader.onload = () => {
+          if (!isCurrent()) return;
+          activeReader = null;
           formAttachment = {
             name: file.name,
             size: file.size,
@@ -413,7 +461,14 @@ export default function(component) {
           if (input) input.focus();
         };
         reader.onerror = () => {
+          if (!isCurrent()) return;
+          activeReader = null;
+          fileInput.value = '';
+          if (bar) bar.style.display = 'none';
           toast('Không thể đọc tệp đã chọn. Vui lòng thử lại.');
+        };
+        reader.onabort = () => {
+          if (isCurrent()) activeReader = null;
         };
         reader.readAsDataURL(file);
       });
@@ -422,6 +477,7 @@ export default function(component) {
     if (previewRemove) {
       previewRemove.addEventListener('click', e => {
         e.preventDefault();
+        cancelRead();
         formAttachment = null;
         if (fileInput) fileInput.value = '';
         if (bar) bar.style.display = 'none';
@@ -430,22 +486,27 @@ export default function(component) {
   });
 
   const dialog = app.querySelector('.info-dialog');
-  const showDialog = (title, markup) => {
+  const showDialog = (title, markup, history = false) => {
+    dialog.toggleAttribute('data-history', history);
     dialog.querySelector('h2').textContent = title;
     dialog.querySelector('.dialog-body').innerHTML = markup;
     dialog.showModal();
   };
+  const showHistory = () => showDialog('Lịch sử trò chuyện', app.querySelector('#history-content').innerHTML, true);
+  if (app.dataset.view === 'chat' && (data.open_history || historyWasOpen)) showHistory();
+  const supportEmail = String(data.support_email || '').trim();
+  const contact = /^[^\s@<>?,;:&%]+@[^\s@<>?,;:&%]+\.[^\s@<>?,;:&%]+$/u.test(supportEmail)
+    ? `<p>Bạn có thể gửi yêu cầu hỗ trợ hoặc yêu cầu liên quan đến dữ liệu cá nhân tới <a href="mailto:${encodeURIComponent(supportEmail).replace('%40', '@')}">${esc(supportEmail)}</a>.</p>`
+    : '';
   const dialogs = {
     guide:['Hướng dẫn sử dụng','<p>Nhập câu hỏi về luật lao động hoặc tải lên hợp đồng (.pdf, .docx, .txt) rồi bấm <strong>Gửi câu hỏi</strong>. Enter để gửi, Shift + Enter để xuống dòng.</p><p>Bạn cũng có thể chọn câu hỏi gợi ý. Nếu trợ lý cần thêm dữ kiện, chọn câu trả lời phù hợp hoặc nhập thông tin bổ sung.</p><p>Mở <strong>Căn cứ pháp lý</strong> để xem điều khoản và nguồn văn bản. Trong trang Trợ lý AI, mở <strong>Lịch sử</strong> để tiếp tục trò chuyện.</p>'],
-    attachment:['Đính kèm văn bản','<p>Trợ lý hỗ trợ đọc trực tiếp các tệp hợp đồng, quyết định, thỏa thuận dạng <strong>.PDF, .DOCX hoặc .TXT</strong> (tối đa 15MB). PDF dạng ảnh scan được nhận dạng bằng OCR (tối đa 10 trang).</p><p>Bấm vào nút <strong>Đính kèm văn bản</strong> (biểu tượng kẹp giấy) tại ô nhập liệu để tải tệp lên đối chiếu và rà soát pháp luật.</p>'],
-    policy:['Chính sách sử dụng','<p>VietLabor AI hỗ trợ tra cứu thông tin pháp luật lao động từ các văn bản trong cơ sở dữ liệu. Nội dung cung cấp mang tính tham khảo và không thay thế ý kiến tư vấn chuyên môn cho tình huống pháp lý cụ thể.</p>'],
-    terms:['Điều khoản','<p>VietLabor AI hỗ trợ tra cứu thông tin pháp luật lao động từ các văn bản trong cơ sở dữ liệu. Nội dung cung cấp mang tính tham khảo và không thay thế ý kiến tư vấn chuyên môn cho tình huống pháp lý cụ thể.</p>'],
-    contact:['Liên hệ','<p>Thông tin liên hệ chưa được cấu hình.</p><p>Bạn có thể gửi góp ý qua mục <strong>Phản hồi</strong> của ứng dụng.</p>'],
+    attachment:['Đính kèm văn bản','<p>Trợ lý hỗ trợ đọc trực tiếp các tệp hợp đồng, quyết định, thỏa thuận dạng <strong>.PDF, .DOCX hoặc .TXT</strong> (tối đa 15MB). PDF tối đa 100 trang và không đặt mật khẩu; ảnh scan được nhận dạng bằng OCR tối đa 10 trang. Mỗi lượt đọc tối đa 15.000 ký tự; hãy chia nhỏ văn bản dài để rà soát đầy đủ.</p><p>Bấm vào nút <strong>Đính kèm văn bản</strong> (biểu tượng kẹp giấy) tại ô nhập liệu để tải tệp lên đối chiếu và rà soát pháp luật.</p>'],
+    policy:['Chính sách sử dụng và dữ liệu','<p>Khi bạn đăng ký, VietLaborAI dùng tên và email để quản lý tài khoản. Supabase Auth gửi email xác minh và khôi phục mật khẩu. Quản trị viên được phân quyền có thể xem hồ sơ và trạng thái tài khoản.</p><p>Lịch sử của khách nằm trong phiên đang mở. Sau khi đăng nhập, cuộc trò chuyện được lưu trên Supabase theo tài khoản của bạn. Trình duyệt dùng cookie để giữ đăng nhập khi tải lại hoặc mở lại trang. Trên máy dùng chung, hãy đăng xuất khi dùng xong. Với tệp đính kèm, lịch sử có thể chứa tên tệp, kích thước, loại tệp và nội dung được trích lại trong câu trả lời. Trong <strong>Quản lý dữ liệu của tôi</strong>, bạn có thể xuất lịch sử ra JSON hoặc xóa lịch sử đã lưu.</p><p>Khi bạn đăng nhập và gửi câu hỏi cho AI, hệ thống có thể ghi mã tài khoản, thời điểm, thời gian xử lý và trạng thái thành công để thống kê hoạt động.</p><p>Quản trị viên đọc được lời nhận xét bạn gửi. Câu hỏi và câu trả lời được đính kèm khi bạn chọn chia sẻ. Xóa lịch sử trò chuyện và xóa phản hồi là hai thao tác riêng. Bạn có thể thu hồi nội dung đã chia sẻ hoặc xóa cả phản hồi trong mục quản lý dữ liệu. Việc thu hồi áp dụng cho dữ liệu còn trên hệ thống.</p>' + contact],
+    terms:['Điều khoản sử dụng','<p>VietLaborAI hỗ trợ tra cứu pháp luật lao động và bảo hiểm xã hội Việt Nam. Khi hỏi, hãy nêu thời điểm xảy ra sự việc, loại hợp đồng và các dữ kiện liên quan. Mở <strong>Căn cứ pháp lý</strong> để kiểm tra điều, khoản và thời gian áp dụng. Khi đọc văn bản hợp nhất, đối chiếu ngày có hiệu lực của phần sửa đổi với ngày xảy ra sự việc. Nếu câu trả lời dẫn thông báo về quy định sắp có hiệu lực, hãy kiểm tra bản luật đã công bố trước khi áp dụng.</p><p>Hãy che số định danh, địa chỉ, chữ ký và thông tin của người khác trước khi gửi hợp đồng. Nếu phát hiện trích dẫn sai, dùng nút phản hồi dưới câu trả lời và ghi rõ điều khoản cần kiểm tra. Với quyết định ảnh hưởng đến quyền lợi cụ thể, bạn có thể mang văn bản gốc cùng hồ sơ đến cơ quan có thẩm quyền hoặc người tư vấn chuyên môn.</p>'],
+    contact:['Liên hệ',contact + '<p>Sau khi đăng nhập, bạn có thể gửi góp ý trong mục <strong>Phản hồi</strong> của ứng dụng.</p>'],
     feedback:['Phản hồi','<form class="feedback-form"><label for="vl-feedback">Góp ý về giao diện hoặc câu trả lời</label><textarea id="vl-feedback" required maxlength="1000" placeholder="Nhập góp ý của bạn..."></textarea><button class="send" type="submit">Gửi phản hồi</button></form>'],
   };
-  const escapeHtml = value => String(value || '')
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const escapeHtml = esc;
   // Builds a printable consultation document from the already-rendered (and
   // server-escaped) answer. Only the user's question is raw text, so it is
   // escaped here.
@@ -548,17 +609,32 @@ ${citations ? `<h2>Căn cứ pháp lý</h2><ol class="citations">${citations}</o
       scrollToLatest(true);
       emit({type:'query', text:button.dataset.query});
     }
+    else if (button.hasAttribute('data-reattach')) {
+      const index = data.messages.findIndex(message => message.id === button.dataset.reattach);
+      const question = index > 0 ? data.messages[index - 1] : null;
+      const composer = app.querySelector('[data-pane="chat"] .composer');
+      const input = composer?.querySelector('textarea');
+      if (!input || question?.role !== 'user') return;
+      if (!input.value.trim()) {
+        input.value = question.content;
+        input.dispatchEvent(new window.Event('input', {bubbles: true}));
+      }
+      composer.querySelector('.vl-file-input')?.click();
+    }
     else if (button.hasAttribute('data-event')) {
       if (button.dataset.event === 'new_chat') {
         app.dataset.view = 'chat';
         app.querySelectorAll('.sidebar-conv-row').forEach(row => row.classList.remove('active'));
       }
-      emit({type:button.dataset.event});
+      emit(button.dataset.event === 'regenerate'
+        ? {type:'regenerate', id:button.dataset.answerId}
+        : {type:button.dataset.event});
     }
     else if (button.hasAttribute('data-conversation')) {
       const targetConv = button.dataset.conversation;
+      if (dialog.open && dialog.hasAttribute('data-history')) dialog.close();
       app.querySelectorAll('.sidebar-conv-row').forEach(row => {
-        const hasBtn = row.querySelector(`[data-conversation="${targetConv}"]`);
+        const hasBtn = row.querySelector('[data-conversation]')?.dataset.conversation === targetConv;
         row.classList.toggle('active', Boolean(hasBtn));
       });
       app.dataset.view = 'chat';
@@ -570,7 +646,8 @@ ${citations ? `<h2>Căn cứ pháp lý</h2><ol class="citations">${citations}</o
       event.stopPropagation();
       const deleteId = button.dataset.delete;
       if (deleteId === 'all') {
-        if (!window.confirm('Bạn có chắc chắn muốn xóa toàn bộ lịch sử trò chuyện không?')) {
+        const prompt = 'Bạn có chắc chắn muốn xóa toàn bộ lịch sử trò chuyện không?';
+        if (!window.confirm(prompt)) {
           return;
         }
       }
@@ -601,23 +678,26 @@ ${citations ? `<h2>Căn cứ pháp lý</h2><ol class="citations">${citations}</o
           const templates = JSON.parse(templatesScript.textContent);
           const item = templates.find(t => t.id === templateId);
           if (item) {
-            const safeContent = item.content
-              .replace(/&/g, '&amp;')
-              .replace(/</g, '&lt;')
-              .replace(/>/g, '&gt;');
+            const safeTitle = esc(item.title);
+            const safeDesc = esc(item.summary ?? item.desc ?? '');
+            const safeCat = esc(item.tag ?? item.cat ?? '');
+            const safeBadge = esc(item.basis ?? item.badge ?? '');
+            const safeId = esc(item.id);
+            const safeQuery = esc(item.query);
+            const safeContent = esc(item.content);
             const modalMarkup = `
-              <div class="template-modal-body">
+              <div class="template-modal-body" data-template-title="${safeTitle}">
                 <div class="template-modal-meta">
-                  <span class="template-modal-tag">${item.tag}</span>
-                  <span class="template-modal-basis">${item.basis}</span>
+                  <span class="template-modal-tag">${safeCat}</span>
+                  <span class="template-modal-basis">${safeBadge}</span>
                 </div>
-                <p class="template-modal-desc">${item.summary}</p>
+                <p class="template-modal-desc">${safeDesc}</p>
                 <div class="template-modal-toolbar">
-                  <button class="btn-copy-template" data-tpl-copy="${item.id}">
+                  <button class="btn-copy-template" data-tpl-copy="${safeId}">
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 4v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7.242a2 2 0 0 0-.602-1.43L16.083 2.57A2 2 0 0 0 14.685 2H10a2 2 0 0 0-2 2z"/><path d="M16 18v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h2"/></svg>
                     <span>Sao chép toàn bộ mẫu</span>
                   </button>
-                  <button class="btn-ai-fill" data-query="${item.query.replace(/"/g, '&quot;')}">
+                  <button class="btn-ai-fill" data-query="${safeQuery}">
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
                     <span>Nhờ AI điền thông tin</span>
                   </button>
@@ -628,7 +708,7 @@ ${citations ? `<h2>Căn cứ pháp lý</h2><ol class="citations">${citations}</o
               </div>
             `;
             dialog.classList.add('template-dialog-view');
-            showDialog(item.title, modalMarkup);
+            showDialog(String(item.title ?? ''), modalMarkup);
           }
         } catch (e) {
           console.error(e);
@@ -674,7 +754,7 @@ ${citations ? `<h2>Căn cứ pháp lý</h2><ol class="citations">${citations}</o
       exportAnswer(button.dataset.export);
     } else if (button.hasAttribute('data-dialog')) {
       const key = button.dataset.dialog;
-      if (key === 'history') showDialog('Lịch sử trò chuyện', app.querySelector('#history-content').innerHTML);
+      if (key === 'history') showHistory();
       else if (dialogs[key]) showDialog(...dialogs[key]);
     }
   };
@@ -711,10 +791,11 @@ ${citations ? `<h2>Căn cứ pháp lý</h2><ol class="citations">${citations}</o
   if (data.notice) toast(data.notice);
   return () => {
     try {
+      attachmentCleanups.forEach(cleanup => cleanup());
+      scrollTimers.forEach(timer => clearTimeout(timer));
       if (app) app.removeEventListener('click', onClick);
       if (toastTimer) clearTimeout(toastTimer);
       if (thinkingTimer) clearInterval(thinkingTimer);
-      if (typeTimer) clearInterval(typeTimer);
       if (authForm) authForm.removeEventListener('submit', onAuthSubmit);
       if (authDialog) {
         authDialog.removeEventListener('click', onAuthBackdrop);

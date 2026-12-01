@@ -59,7 +59,7 @@ def test_rw_tnld_01_regression_resolved(parser, decomposer, selector, sufficienc
     Must parse both UNPAID_INSURANCE and OCCUPATIONAL_ACCIDENT.
     Must decompose into at least 2 distinct issues.
     Must select L_84_2015#d38, L_84_2015#d39, VBHN_18_2026#d168.
-    Must suppress Điều 26 Luật BHXH (ốm đau).
+    Must suppress Điều 43 Luật BHXH (ốm đau).
     """
     query = "Công ty chưa đóng BHXH, tôi bị gãy chân khi đang làm việc"
 
@@ -118,10 +118,10 @@ def test_rw_tnld_01_regression_resolved(parser, decomposer, selector, sufficienc
             },
         },
         {
-            "chunk_id": "VBHN_58_2025#d26-k1",
+            "chunk_id": "VBHN_58_2025#d43-k1",
             "metadata": {
                 "doc_id": "VBHN_58_2025",
-                "article_number": 26,
+                "article_number": 43,
                 "clause_number": 1,
                 "article_title": "Thời gian hưởng chế độ ốm đau",
                 "content": "Thời gian tối đa hưởng chế độ ốm đau trong một năm đối với người lao động tính theo ngày làm việc không kể ngày nghỉ lễ, nghỉ Tết, ngày nghỉ hằng tuần là 30 ngày nếu làm việc trong điều kiện bình thường",
@@ -136,7 +136,7 @@ def test_rw_tnld_01_regression_resolved(parser, decomposer, selector, sufficienc
     # Verify locked chunks
     assert "L_84_2015#d38-k1" in sel_res.selected_chunk_ids or "L_84_2015#d38-k3" in sel_res.selected_chunk_ids
     assert "L_84_2015#d39-k4" in sel_res.selected_chunk_ids, "L_84_2015#d39-k4 MUST be locked for uninsured accident"
-    assert "VBHN_58_2025#d26-k1" not in sel_res.selected_chunk_ids, "Sickness provision d26 MUST NOT be selected for accident"
+    assert "VBHN_58_2025#d43-k1" not in sel_res.selected_chunk_ids, "Sickness provision d26 MUST NOT be selected for accident"
 
     # Step 5: Evidence Sufficiency Gate
     val_res = sufficiency_validator.validate(
@@ -212,6 +212,34 @@ def test_evidence_mapper_replaces_tokens_with_canonical_metadata():
     assert "[E2]" not in replaced
 
 
+def test_filtered_citation_keeps_its_original_number_without_adding_a_claim():
+    mapper = EvidenceMapper()
+    blocks = [EvidenceBlock(f"E{i}", f"VBHN_18_2026#d{art}-k1", "18/VBHN-VPQH",
+                            "Bộ luật Lao động", article_number=art, clause_number=1)
+              for i, art in enumerate((13, 22, 113), 1)]
+    mapper.register_blocks(blocks)
+    allowed = {blocks[2].chunk_id}
+    label = "Khoản 1 Điều 113 Bộ luật Lao động 2019"
+    for prefix in ("Bạn có quyền đòi lại", "Bạn có quyền yêu cầu bồi thường"):
+        assert mapper.replace_evidence_tokens_in_text(prefix + " [E3].", allowed) == f"{prefix} ({label})."
+        assert mapper.replace_evidence_tokens_in_text(prefix + " ([E3]).", allowed) == f"{prefix} ({label})."
+    assert mapper.replace_evidence_tokens_in_text("Theo [E3], bạn được nghỉ.", allowed) == f"Theo {label}, bạn được nghỉ."
+    assert mapper.replace_evidence_tokens_in_text("[E3], bạn được nghỉ.", allowed) == f"Theo {label}, bạn được nghỉ."
+    assert mapper.replace_evidence_tokens_in_text("[E1]", allowed) == ""
+    assert mapper.replace_evidence_tokens_in_text("(E8)", allowed) == ""
+    assert mapper.replace_evidence_tokens_in_text("[E3, E1]", allowed) == f"(căn cứ: {label})"
+
+
+@pytest.mark.parametrize("question,expected_boost", [
+    ("Theo Điều 139 Bộ luật Lao động, tôi được nghỉ bao lâu?", False),
+    ("Điều 13 Luật Bảo hiểm xã hội quy định những gì?", False),
+    ("Điều 13 Bộ luật Lao động quy định những gì?", True),
+])
+def test_contract_definition_respects_requested_article_and_document(parser, selector, question, expected_boost):
+    clause = dict(chunk_id="VBHN_18_2026#d13-k1", doc_id="VBHN_18_2026", article_number=13, clause_number=1, point=None)
+    assert (selector._score_qualifier(parser.parse(question), clause, "") > 0) == expected_boost
+
+
 # =============================================================================
 # 3. Semantic Incompatibility Penalty Tests
 # =============================================================================
@@ -235,10 +263,10 @@ def test_sickness_chunk_penalized_on_occupational_accident_query(selector, parse
         },
     }
     sickness_chunk = {
-        "chunk_id": "VBHN_58_2025#d26-k1",
+        "chunk_id": "VBHN_58_2025#d43-k1",
         "metadata": {
             "doc_id": "VBHN_58_2025",
-            "article_number": 26,
+            "article_number": 43,
             "clause_number": 1,
             "article_title": "Thời gian hưởng chế độ ốm đau",
             "content": "Thời gian tối đa hưởng chế độ ốm đau là 30 ngày làm việc",
@@ -299,10 +327,10 @@ def test_event_mismatch_detected_when_accident_query_only_has_sickness_evidence(
     query = "Tôi bị tai nạn lao động gãy chân khi đang làm việc ở công ty"
     sickness_locked = [
         {
-            "chunk_id": "VBHN_58_2025#d26",
+            "chunk_id": "VBHN_58_2025#d43",
             "metadata": {
                 "doc_id": "VBHN_58_2025",
-                "article_number": 26,
+                "article_number": 43,
                 "article_title": "Thời gian hưởng chế độ ốm đau",
                 "content": "Thời gian tối đa hưởng chế độ ốm đau là 30 ngày làm việc",
             },

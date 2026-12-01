@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -9,7 +10,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument("--stdout", action="store_true", help="Write JSON to standard output (default).")
+    destination.add_argument("--output", type=Path, help="Save the rendered test fixtures to this file.")
+    args = parser.parse_args()
     from ui.components.account_portal import portal_markup
     from ui.components.approved_layout import layout_markup
 
@@ -30,18 +37,21 @@ def main():
                 {"id": "q1", "role": "user", "content": "Private question"},
                 {"id": "a1", "role": "assistant", "content": "Private answer", "structured_data": {}},
             ],
-            [],
+            [{"id": "c1", "title": "Cuộc trò chuyện của tôi"}],
             False,
             "c1",
             username="Test User",
         ),
         "account-password": portal_markup("account-password", profile),
         "admin-users": portal_markup("admin-users", profile, {"profiles": [profile]}),
+        "admin-documents": portal_markup("admin-documents", profile, {"legal_documents": []}),
     }
-    directory = ROOT / "storage" / "test_tools"
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "ui-fixtures.json").write_text(json.dumps(fixtures, ensure_ascii=False), encoding="utf-8")
-    print("Rendered test-only component fixtures into storage/test_tools/ui-fixtures.json")
+    if args.output is None:
+        print(json.dumps(fixtures))
+        return
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("x", encoding="utf-8") as handle:
+        json.dump(fixtures, handle, ensure_ascii=False)
 
 
 if __name__ == "__main__":

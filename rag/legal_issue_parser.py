@@ -9,9 +9,29 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set
+from functools import cached_property
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
+if TYPE_CHECKING:
+    from rag.legal_time import EventTime
+
+from rag.benefit_evidence import named_benefits
+from rag.birth_leave_intent import family_benefit_role, maternity_return_timing
+from rag.calculation_inputs import asks_night_work_window
+from rag.conversational import fold_vietnamese
+from rag.internal_rules import registration_request
+from rag.query_processor import (
+    asks_family_leave,
+    asks_sickness_eligibility,
+    contrasting_job_assignments,
+    employee_initiates_exit,
+    employer_secondment,
+    notice_concerns_termination,
+    without_temporary_leave_as_exit,
+)
 from rag.query_router import QueryRouter
+from rag.retirement_context import affirmative_retirement_text, pensioner_contribution_question
+from rag.statutory_constraints import P_RESTORE_CONTRACTED_JOB
 
 
 @dataclass
@@ -48,6 +68,12 @@ class LegalIssue:
     needs_clarification: bool = False
     clarification_prompt: Optional[str] = None
     clarification_options: List[str] = field(default_factory=list)
+    applicability_time: EventTime | None = field(default=None, repr=False, compare=False)
+
+    @cached_property
+    def requested_benefit(self):
+        from rag.benefit_evidence import benefit_request
+        return benefit_request(self.raw_query)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -81,6 +107,115 @@ class LegalIssue:
         }
 
 
+_CASUAL_PART_TIME_RE = re.compile(
+    r"(?:xin\s+đi|đi\s+xin|kiếm\s+việc|tìm\s+việc|nhận\s+việc|đồng\s+ý\s+nhận|nhận|"
+    r"thuê(?:\s+(?:các\s+)?(?:cháu|em|học\s+sinh|sinh\s+viên|người))?)"
+    r"\s+làm\s+thêm(?:\s+(?:giúp|dịp|tết|hè|ngoài|buổi|bán\s+thời\s+gian))?(?!\s*giờ)"
+    r"|\bviệc\s+làm\s+thêm\b"
+    r"|\bđi\s+làm\s+thêm\s+(?:giúp|dịp|tết|hè)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_OVERTIME_RE = re.compile(
+    r"làm\s+thêm\s+giờ|giờ\s+làm\s+thêm|huy\s+động\s+làm\s+thêm|tăng\s+ca|ngoài\s+giờ|"
+    r"(?:ép|bắt(?:\s+[^\s.?!,;]{1,15}){0,2})\s+làm\s+thêm|"
+    r"làm\s+thêm\s+(?:vào\s+)?(?:ban\s+đêm|ban\s+ngày|ngày\s+thường|ngày\s+nghỉ|ngày\s+lễ|ngày\s+tết|chủ\s+nhật|thứ\s+\w+)|"
+    r"làm\s+thêm\s+(?:tối\s+đa\s+|quá\s+|không\s+quá\s+)?(?:\d+|bao\s+nhiêu|mấy)\s*(?:giờ|tiếng)|"
+    r"(?:tiền|lương|tính\s+tiền)\s+làm\s+thêm|làm\s+12\s+giờ|làm\s+mười\s+hai\s+giờ",
+    re.IGNORECASE,
+)
+
+_CHILD_CARE_CONTEXT_RE = re.compile(
+    r"(?:nuôi\s+con(?:\s+nhỏ|\s+nuôi)?|chăm\s+sóc\s+con(?:\s+nhỏ)?|chăm\s+con(?:\s+nhỏ|\s+ốm)?|"
+    r"con\s+nhỏ|con\s+đẻ|con\s+nuôi|con\s+dưới|con\s+chưa\s+đủ|con\s+chưa\s+đến|con\s+bị|bé)"
+    r"(?:\s+(?:dưới|chưa\s+đủ|chưa\s+đến|<\s*)?\s*\d+\s*(?:tuổi|tháng(?:\s*tuổi)?))?",
+    re.IGNORECASE,
+)
+
+_NUMERIC_COMPARATOR_RE = re.compile(
+    r"(<=|>=|<|>|chưa\s+đến|chưa\s+đủ|dưới|nhỏ\s+hơn|ít\s+hơn|"
+    r"từ\s+đủ|ít\s+nhất|tối\s+thiểu|không\s+quá|tối\s+đa|trên|hơn)\s*(\d+)\s*(tuổi|tháng|năm|ngày|giờ|tiếng|%)?",
+    re.IGNORECASE,
+)
+
+
+def _has_overtime_work_signal(q_norm: str) -> bool:
+    """Distinguishes overtime beyond normal hours from student/casual part-time job-seeking."""
+    if _EXPLICIT_OVERTIME_RE.search(q_norm):
+        return True
+    cleaned = _CASUAL_PART_TIME_RE.sub(" ", q_norm)
+    return any(k in cleaned for k in ["làm thêm", "lam them", "tăng ca", "tang ca"])
+
+
+def _detect_minor_worker_flags(q_norm: str) -> tuple[bool, bool, bool]:
+    """Returns (is_under_15, is_15_to_under_18, is_minor_any) excluding employee's young child."""
+    cleaned = _CHILD_CARE_CONTEXT_RE.sub(" ", q_norm)
+    own_age = (r"(?:^|[.,;?!:(]\s*|\b(?:nếu|khi|vì)\s+)(?:tôi|mình)\s+"
+               r"(?:(?:năm nay|mới|vừa đủ|vừa tròn|chỉ mới)\s+)?")
+    is_under_15 = bool(
+        re.search(
+            r"(?:<\s*15|<=?\s*14|dưới\s+15|chưa\s+đến\s+15|chưa\s+đủ\s+15|nhỏ\s+hơn\s+15|ít\s+hơn\s+15)\s*tuổi\b"
+            r"|(?:từ\s+đủ\s+)?13\s*(?:tuổi\s*)?đến\s+(?:chưa\s+đủ|dưới)\s+15\s*tuổi\b"
+            rf"|{own_age}(?:1[0-4]|[6-9])\s*tuổi\b"
+            r"|\b(?:lao\s+động|người\s+lao\s+động|nhân\s+viên|cháu|em|học\s+sinh)(?:\s+[a-zà-ỹ0-9]+){0,2}\s+(?:mới\s+|đang\s+|chỉ\s+)?(?:1[0-4]|[6-9])\s*tuổi\b"
+            r"|\b(?:1[0-4]|[6-9])\s*tuổi\s+(?:đi\s+làm|xin\s+việc|xin\s+đi\s+làm|vào\s+làm|làm\s+việc|làm\s+thêm)\b",
+            cleaned,
+        )
+    )
+    is_15_to_under_18 = (not is_under_15) and bool(
+        re.search(
+            r"từ\s+(?:đủ\s+)?15\s*(?:tuổi\s*)?đến\s+(?:chưa\s+đủ|dưới)\s+18\s*tuổi\b"
+            r"|(?:<\s*18|<=?\s*17|dưới\s+18|chưa\s+đến\s+18|chưa\s+đủ\s+18)\s*tuổi\b"
+            rf"|{own_age}(?:15|16|17)\s*tuổi\b"
+            r"|\b(?:lao\s+động|người\s+lao\s+động|nhân\s+viên|cháu|em|học\s+sinh)(?:\s+[a-zà-ỹ0-9]+){0,2}\s+(?:mới\s+|đang\s+)?(?:15|16|17)\s*tuổi\b",
+            cleaned,
+        )
+    )
+    is_minor_any = (
+        is_under_15
+        or is_15_to_under_18
+        or any(k in cleaned for k in ["lao động chưa thành niên", "người chưa thành niên", "chưa thành niên", "lao động trẻ em"])
+        or bool(re.search(r"(?:thuê|nhận|sử\s+dụng|tuyển)(?:\s+các)?(?:\s+cháu|\s+em)?\s+học\s+sinh\b", cleaned))
+    )
+    return is_under_15, is_15_to_under_18, is_minor_any
+
+
+def _extract_numeric_comparators(q_lower: str) -> List[Dict[str, Any]]:
+    """Extracts structured numeric comparator expressions (e.g. '< 15 tuổi', 'chưa đến 15 tuổi')."""
+    op_map = {
+        "<": "<",
+        "<=": "<=",
+        ">=": ">=",
+        ">": ">",
+        "chưa đến": "<",
+        "chưa đủ": "<",
+        "dưới": "<",
+        "nhỏ hơn": "<",
+        "ít hơn": "<",
+        "từ đủ": ">=",
+        "ít nhất": ">=",
+        "tối thiểu": ">=",
+        "không quá": "<=",
+        "tối đa": "<=",
+        "trên": ">",
+        "hơn": ">",
+    }
+    extracted: List[Dict[str, Any]] = []
+    for match in _NUMERIC_COMPARATOR_RE.finditer(q_lower):
+        raw_op = re.sub(r"\s+", " ", match.group(1).strip().lower())
+        val = int(match.group(2))
+        unit = (match.group(3) or "").strip().lower()
+        if unit == "tiếng":
+            unit = "giờ"
+        extracted.append({
+            "op": op_map.get(raw_op, raw_op),
+            "value": val,
+            "unit": unit,
+            "raw": match.group(0).strip(),
+        })
+    return extracted
+
+
 def detect_legal_events(query: str) -> List[str]:
     """Detects discrete legal events from a Vietnamese legal query.
 
@@ -107,23 +242,15 @@ def detect_legal_events(query: str) -> List[str]:
     q_norm = unicodedata.normalize("NFC", query).lower()
     events: List[str] = []
 
-    # Người dùng thường mô tả bạo lực bằng ngôn ngữ đời thường như
-    # "sếp đấm/đánh/tát", không dùng thuật ngữ pháp lý "ngược đãi".
-    violence_terms = [
-        "sếp đấm", "sếp đánh", "sếp tát", "sếp đá", "sếp hành hung",
-        "quản lý đấm", "quản lý đánh", "quản lý tát", "quản lý hành hung",
-        "chủ đánh", "chủ đấm", "chủ tát", "chủ hành hung",
-        "bị đánh ở chỗ làm", "bị đấm ở chỗ làm", "bị hành hung ở chỗ làm",
-        "đánh đập người lao động", "ngược đãi người lao động",
-    ]
-    has_workplace_actor = any(k in q_norm for k in [
-        "sếp", "quản lý", "chủ", "người sử dụng lao động", "giám đốc",
-        "trưởng phòng", "trưởng ca", "cấp trên",
-    ])
-    has_violent_act = any(k in q_norm for k in [
-        "đấm", "đánh", "tát", "đá", "hành hung", "đánh đập", "ngược đãi",
-    ])
-    if any(k in q_norm for k in violence_terms) or (has_workplace_actor and has_violent_act):
+    # “Đánh giá”, “đánh máy” and “khai thác đá” are common in labour questions.
+    # Bind a physical act to the assailant or victim before selecting this remedy.
+    manager = r"(?:sếp|quản lý|chủ(?: xưởng| doanh nghiệp)?|người sử dụng lao động|giám đốc|trưởng phòng|trưởng ca|cấp trên)"
+    act = r"(?:đấm|tát|đá|đánh(?: đập)?|hành hung|ngược đãi)"
+    person = r"(?:tôi|em|mình|chúng tôi|người lao động|nhân viên|công nhân|cấp dưới)"
+    if (re.search(rf"\b{manager}(?: của (?:tôi|em|mình))?(?: (?:đã|vừa|lại|hay|thường xuyên|có quyền))* {act}\b"
+                  rf"(?=[?!.,;:]|$| (?:{person}\b|vào\b|đến mức\b|thì\b|có (?:bị|được)\b))", q_norm)
+            or re.search(rf"\b{person} bị {act}\b (?:ở chỗ làm|tại nơi làm việc|bởi {manager}\b)", q_norm)
+            or re.search(r"\b(?:đánh đập|hành hung|ngược đãi) người lao động\b", q_norm)):
         events.append("WORKPLACE_VIOLENCE")
 
     # Contract must exist before work starts.  Keep this distinct from renewal
@@ -173,7 +300,10 @@ def detect_legal_events(query: str) -> List[str]:
         "giao kết hđlđ", "giao kết hợp đồng lao động", "ký kết hđlđ",
         "ký kết hợp đồng lao động", "khi giao kết hợp đồng", "lúc giao kết hợp đồng",
     ])
-    has_principle_intent = any(k in q_norm for k in [
+    # “Theo nguyên tắc chung, ai ...?” asks who can sign, not what
+    # principles the parties must observe when signing.
+    principle_question = re.sub(r"^theo nguyên tắc chung\b[, :]*", "", q_norm).strip()
+    has_principle_intent = any(k in principle_question for k in [
         "nguyên tắc", "nền tảng", "dựa trên yêu cầu nào", "yêu cầu cơ bản",
         "yêu cầu nền tảng", "phải tuân theo những gì", "phải tuân thủ gì",
     ])
@@ -183,6 +313,10 @@ def detect_legal_events(query: str) -> List[str]:
     ])
     if has_formation_context and has_principle_intent and not has_information_intent:
         events.append("CONTRACT_FORMATION_PRINCIPLES")
+
+    if ("phụ lục" in q_norm and any(k in q_norm for k in ["hợp đồng", "hđlđ"])
+            and any(k in q_norm for k in ["sửa", "bổ sung", "thời hạn", "gia hạn", "kéo dài", "tăng lương", "cách hiểu", "quy định chi tiết"])):
+        events.append("CONTRACT_APPENDIX")
 
     # Giao kết nhiều hợp đồng lao động (Điều 19 Bộ luật Lao động 2019)
     is_multiple_contracts = any(k in q_norm for k in [
@@ -210,10 +344,19 @@ def detect_legal_events(query: str) -> List[str]:
         "nghĩa vụ đóng", "bắt buộc phải đóng", "đối tượng tham gia bhxh",
         "sổ bhxh", "chốt sổ bhxh", "chốt sổ bảo hiểm"
     ])
+    # Contribution history is a premise of a benefit question, not a separate
+    # request about the employer's contribution obligations.
+    if (not has_unpaid_ins and has_ins_contrib
+            and (any(term in q_norm for term in ("sinh con", "tử tuất", "lương hưu"))
+                 or set(named_benefits(fold_vietnamese(q_norm))) - {"pension", "unemployment"})):
+        has_ins_contrib = any(k in q_norm for k in ["mức đóng", "tỷ lệ đóng", "nghĩa vụ đóng", "trách nhiệm đóng", "phải đóng bao nhiêu", "chốt sổ"])
     has_voluntary_support = (
         ("bảo hiểm xã hội tự nguyện" in q_norm or "bhxh tự nguyện" in q_norm)
         and "hỗ trợ" in q_norm
     )
+    if has_voluntary_support:
+        from rag.voluntary_insurance_support import asks_support_rates
+        has_voluntary_support = asks_support_rates(q_norm)
     if has_voluntary_support:
         events.append("VOLUNTARY_SOCIAL_INSURANCE_SUPPORT")
     elif has_unpaid_ins:
@@ -223,7 +366,9 @@ def detect_legal_events(query: str) -> List[str]:
         events.append("INSURANCE_CONTRIBUTION")
 
     # 2. Occupational Accident & Workplace Injury
-    is_workplace_accident = any(k in q_norm for k in [
+    occupational_facts = re.sub(r"\b(?:không phải|không do) (?:là )?(?:bệnh nghề nghiệp|tai nạn lao động|tnlđ|bnn)\b|"
+                                r"\bngoài (?:nơi làm việc|công ty|xưởng)\b", " ", q_norm)
+    is_workplace_accident = any(k in occupational_facts for k in [
         "tai nạn lao động", "tnlđ", "tai nạn khi đang làm", "tai nạn lúc đang làm",
         "tai nạn trong ca", "tai nạn ở công ty", "tai nạn tại nơi làm việc",
         "bị máy kẹp", "bị máy ép", "ngã giàn giáo", "đi làm bị tai nạn",
@@ -232,17 +377,17 @@ def detect_legal_events(query: str) -> List[str]:
         "bảo hiểm tai nạn", "bảo hiểm tnlđ", "tai nạn xe nâng",
         "từ nơi ở đến nơi làm việc", "từ nơi làm việc về nơi ở", "trên tuyến đường đi và về"
     ]) or (
-        any(k in q_norm for k in ["gãy chân", "gãy tay", "đứt tay", "bỏng", "ngã", "té", "bị té", "té ngã", "trượt chân", "chấn thương", "máy dập", "máy chém", "máy cuốn", "máy khâu", "máy may", "đâm vào tay", "kẹp tay", "đâm vào", "kẹp"])
-        and any(k in q_norm for k in ["đang làm", "khi làm việc", "trong giờ làm", "trong ca", "tại xưởng", "ở xưởng", "ở công ty", "công ty", "cty", "doanh nghiệp", "người lao động", "lúc làm việc", "chỗ làm", "làm việc", "công trình", "xí nghiệp"])
+        any(k in occupational_facts for k in ["gãy chân", "gãy tay", "đứt tay", "bỏng", "ngã", "té", "bị té", "té ngã", "trượt chân", "chấn thương", "máy dập", "máy chém", "máy cuốn", "máy khâu", "máy may", "đâm vào tay", "kẹp tay", "đâm vào", "kẹp"])
+        and any(k in occupational_facts for k in ["đang làm", "khi làm việc", "trong giờ làm", "trong ca", "tại xưởng", "ở xưởng", "ở công ty", "công ty", "cty", "doanh nghiệp", "người lao động", "lúc làm việc", "chỗ làm", "làm việc", "công trình", "xí nghiệp"])
     ) or (
-        "tai nạn" in q_norm and any(k in q_norm for k in ["ở xưởng", "tại xưởng", "nhà xưởng", "công trình", "công ty", "doanh nghiệp", "nơi làm việc", "xe nâng", "trong giờ làm việc", "trong ca làm việc"])
+        "tai nạn" in occupational_facts and any(k in occupational_facts for k in ["ở xưởng", "tại xưởng", "nhà xưởng", "công trình", "công ty", "doanh nghiệp", "nơi làm việc", "xe nâng", "trong giờ làm việc", "trong ca làm việc"])
     )
     if is_workplace_accident:
         events.append("OCCUPATIONAL_ACCIDENT")
         events.append("WORKPLACE_INJURY")
 
     # 3. Occupational Disease
-    if any(k in q_norm for k in ["bệnh nghề nghiệp", "bnn", "nhiễm độc chì", "bụi phổi", "điếc nghề nghiệp"]):
+    if any(k in occupational_facts for k in ["bệnh nghề nghiệp", "bnn", "nhiễm độc chì", "bụi phổi", "điếc nghề nghiệp"]):
         events.append("OCCUPATIONAL_DISEASE")
 
     # 4. Ordinary Sickness (Must not trigger if only workplace accident happened)
@@ -267,30 +412,47 @@ def detect_legal_events(query: str) -> List[str]:
         events.append("MATERNITY")
 
     # 6. Termination
-    if any(k in q_norm for k in ["sa thải", "đuổi việc", "chấm dứt hợp đồng", "hết hạn hợp đồng", "hết hợp đồng", "đơn phương chấm dứt", "thôi việc", "nghỉ việc", "bị cho thôi việc", "cho thôi việc", "cho nghỉ việc", "báo trước", "nếu nghỉ", "muốn nghỉ", "xin nghỉ", "trả sổ", "chốt sổ", "trả sổ bảo hiểm", "trả lại sổ"]):
+    termination_text = re.sub(r"nghỉ việc riêng|xin nghỉ (?:cưới|tang|phép)", "", without_temporary_leave_as_exit(q_norm))
+    notice_of_exit = "báo trước" in termination_text and notice_concerns_termination(termination_text)
+    if notice_of_exit or any(k in termination_text for k in ["sa thải", "đuổi việc", "chấm dứt hợp đồng", "hết hạn hợp đồng", "hết hợp đồng", "đơn phương chấm dứt", "thôi việc", "nghỉ việc", "bị cho thôi việc", "cho thôi việc", "cho nghỉ việc", "nếu nghỉ", "muốn nghỉ", "xin nghỉ", "trả sổ", "chốt sổ", "trả sổ bảo hiểm", "trả lại sổ"]):
         events.append("TERMINATION")
 
-    # 6a. Wage payment, underpayment, unauthorized deduction, and delayed wage
-    strong_wage_signal = any(k in q_norm for k in [
+    # 6a. Wage payment, underpayment, unauthorized deduction, delayed wage, and minimum wage
+    is_minimum_wage = (
+        any(k in q_norm for k in ["lương tối thiểu", "mức lương tối thiểu", "293/2025", "nghị định 293"])
+        or ("lương" in q_norm and bool(re.search(r"\bvùng\s*(?:iv|iii|ii|i|1|2|3|4)(?!\w)", q_norm)))
+    )
+    strong_wage_signal = is_minimum_wage or any(k in q_norm for k in [
         "chậm trả lương", "nợ lương", "kỳ hạn trả lương", "không trả lương", "khấu trừ lương",
         "deal lương", "thỏa thuận lương", "chỉ trả", "trả thiếu", "bớt lương", "cắt lương",
         "trừ lương", "thu phí", "làm phí", "trừ phí", "giữ lương", "khấu trừ", "không trả đủ",
         "trả không đủ", "hụt lương", "bớt tiền", "phí gì đó"
     ])
-    general_wage_signal = any(k in q_norm for k in ["trả lương", "tiền lương", "lương tháng", "lương ngày"])
+    general_wage_signal = any(k in q_norm for k in ["trả lương", "tiền lương", "lương tháng", "lương ngày", "mức lương"])
     if strong_wage_signal or (
         general_wage_signal
         and "OCCUPATIONAL_ACCIDENT" not in events
         and "WORKPLACE_INJURY" not in events
     ):
         events.append("WAGE_AND_SALARY")
+    if is_minimum_wage:
+        events.append("MINIMUM_WAGE")
 
-    # 6b. Overtime / working-time limits and consent
-    if any(k in q_norm for k in [
-        "làm thêm", "tăng ca", "ngoài giờ", "ép làm thêm", "giờ làm thêm",
-        "làm 12 giờ", "làm mười hai giờ"
-    ]):
+    # 6b. Overtime / working-time limits and consent (distinguish from casual student part-time work)
+    if _has_overtime_work_signal(q_norm):
         events.append("OVERTIME")
+
+    # 6c. Minor workers (< 15 and 15 to under 18, Điều 143-147 BLLĐ)
+    is_under_15, _, is_minor_worker = _detect_minor_worker_flags(q_norm)
+    if is_under_15:
+        events.append("UNDER_15_WORKER")
+        events.append("MINOR_WORKER")
+    elif is_minor_worker:
+        events.append("MINOR_WORKER")
+
+    # 6d. Domestic workers (giúp việc gia đình, Điều 161-165 BLLĐ & Điều 89 NĐ 145/2020)
+    if any(k in q_norm for k in ["giúp việc gia đình", "người giúp việc", "lao động giúp việc"]):
+        events.append("DOMESTIC_WORKER")
 
     if any(k in q_norm for k in [
         "trừ thưởng", "cắt thưởng", "không xét thưởng", "phạt tiền", "cắt lương",
@@ -302,8 +464,27 @@ def detect_legal_events(query: str) -> List[str]:
     if any(k in q_norm for k in ["đào tạo", "học nghề", "tập nghề", "bồi dưỡng", "chi phí đào tạo", "bồi hoàn chi phí", "cử đi học", "cử đi đào tạo", "đền tiền", "đền bù chi phí"]):
         events.append("VOCATIONAL_TRAINING")
 
-    # 8. Retirement
-    if any(k in q_norm for k in ["nghỉ hưu", "tuổi hưu", "hưu trí", "lương hưu", "135/2020"]):
+    # 8. Elderly worker re-employment (Điều 148-149 BLLĐ) vs Retirement age / pension
+    pension_facts = affirmative_retirement_text(q_norm)
+    is_elderly_worker = (
+        any(k in pension_facts for k in ["người lao động cao tuổi", "lao động cao tuổi"])
+        or (
+            any(k in pension_facts for k in ["đã nghỉ hưu", "đang hưởng lương hưu", "sau khi nghỉ hưu", "người cao tuổi"])
+            and any(k in q_norm for k in [
+                "đi làm", "xin đi làm", "làm lại", "tiếp tục làm", "ký hợp đồng",
+                "ký kết hợp đồng", "giao kết", "sử dụng", "làm bảo vệ",
+            ])
+        )
+    )
+    asks_retirement_or_pension = any(k in q_norm for k in [
+        "tuổi nghỉ hưu", "tuổi hưu", "135/2020", "lộ trình",
+        "tỷ lệ lương hưu", "mức lương hưu", "điều kiện hưởng lương hưu", "chưa đủ", "mới đóng",
+    ])
+    if is_elderly_worker and not pensioner_contribution_question(q_norm):
+        events.append("ELDERLY_WORKER")
+    if any(k in pension_facts for k in ["nghỉ hưu", "tuổi hưu", "hưu trí", "lương hưu", "135/2020"]) and (
+        not is_elderly_worker or asks_retirement_or_pension
+    ):
         events.append("RETIREMENT")
 
     # 9. Unemployment
@@ -319,7 +500,7 @@ def detect_legal_events(query: str) -> List[str]:
         events.append("SAFETY_WORK_REFUSAL")
 
     # 11. Misassigned work / Reassignment to different work (Điều 29 & Điều 35k2a)
-    has_misassigned_work = any(k in q_norm for k in [
+    has_misassigned_work = contrasting_job_assignments(query) or re.search(P_RESTORE_CONTRACTED_JOB, q_norm) or any(k in q_norm for k in [
         "không được bố trí đúng", "không bố trí đúng", "bố trí công việc không đúng",
         "không đúng công việc", "làm công việc khác", "chuyển làm việc khác",
         "chuyển sang làm việc khác", "chuyển công việc khác", "làm bốc vác",
@@ -328,15 +509,25 @@ def detect_legal_events(query: str) -> List[str]:
         "bố trí công việc theo đúng hợp đồng", "không bố trí theo đúng hợp đồng",
         "kiến nghị với giám đốc công ty bố trí công việc", "kiến nghị bố trí công việc",
     ])
+    # Refusing the extra days may be phrased as "tạm chuyển quá 60 ngày", with the new job implicit.
+    if not has_misassigned_work and "ngừng việc" in q_norm:
+        has_misassigned_work = re.search(r"(?:tạm (?:thời )?chuyển|điều chuyển)\b.{0,35}(?:quá|vượt)\s*60\s*ngày", q_norm)
     if has_misassigned_work:
-        events.append("MISASSIGNED_WORK_TERMINATION")
+        events.append("WORK_REASSIGNMENT")
+        if "TERMINATION" in events:
+            events.append("MISASSIGNED_WORK_TERMINATION")
+        if "ngừng việc" in q_norm:
+            events.append("WORK_REASSIGNMENT_STOPPAGE")
 
     # 12. Multiple labor contracts (Điều 19 BLLĐ)
     has_multiple_employers = any(k in q_norm for k in [
         "nhiều hợp đồng", "nhiều hđlđ", "2 hợp đồng", "hai hợp đồng",
-        "nhiều công ty", "2 công ty", "hai công ty", "công ty khác",
+        "nhiều công ty", "2 công ty", "hai công ty",
         "làm cho 2 nơi", "làm hai nơi", "hai nơi", "2 nơi", "nhiều nơi",
-    ]) or (
+    ]) or ("công ty khác" in q_norm and not re.search(
+        r"(?:nghỉ việc|thôi việc|chấm dứt hợp đồng)[^?!.]{0,45}\b(?:sang|chuyển đến|đến) "
+        r"(?:làm (?:việc )?(?:ở |tại )?)?công ty khác", q_norm
+    )) or (
         ("cty a" in q_norm or "công ty a" in q_norm) and ("cty b" in q_norm or "công ty b" in q_norm)
     )
     if has_multiple_employers:
@@ -364,6 +555,9 @@ def detect_legal_events(query: str) -> List[str]:
     if has_discipline_limit:
         events.append("DISCIPLINE_STATUTE_OF_LIMITATIONS")
 
+    if registration_request(q_norm):
+        events.append("INTERNAL_RULE_REGISTRATION")
+
     if not events:
         events.append("UNKNOWN")
 
@@ -377,9 +571,36 @@ def detect_legal_events(query: str) -> List[str]:
     return deduped
 
 
+def termination_initiators(text: str) -> tuple[bool, bool]:
+    """Recognize explicit employee/employer actions, not mere party mentions."""
+    text = text.lower()
+    employer = bool(re.search(
+        r"\b(?:công ty|doanh nghiệp|người sử dụng lao động|nsdlđ|sếp)\s+"
+        r"(?:(?:đã|muốn|sẽ|tự ý)\s+)*(?:đơn phương|chấm dứt|cho (?:nghỉ|thôi việc)|đuổi|sa thải)\b",
+        text,
+    ))
+    person = (
+        r"(?:người lao động|nlđ|nhân viên|tôi|em|mình|"
+        r"(?:anh|chị|bạn)(?:\s+(?!(?:đã|tự|đơn|muốn|xin|nghỉ|chấm|có|phải)\b)\w+){0,3})"
+    )
+    employee = bool(re.search(
+        rf"\b{person}\s+(?:(?:đã|tự ý|muốn|xin|định|sẽ|quyết định)\s+)*"
+        r"(?:nghỉ(?: việc| làm| ngang)?|thôi việc|bỏ việc|đơn phương|chấm dứt)\b",
+        text,
+    ) or re.search(
+        rf"\b(?:tự ý|đơn phương)\s+(?:nghỉ việc|chấm dứt)\b[^.!?\n]{{0,90}}"
+        rf"\b{person}\s+(?:có\s+)?(?:phải\s+)?bồi thường\b",
+        text,
+    ))
+    return employee, employer
+
+
 def determine_required_evidence_roles(events: List[str], query_lower: str) -> List[str]:
     """Deterministically identifies mandatory evidence roles required to substantiate an answer."""
     roles: List[str] = []
+    family_role = family_benefit_role(query_lower)
+    if family_role:
+        roles.append(family_role)
     if "WORKPLACE_VIOLENCE" in events:
         roles.extend([
             "EMPLOYER_MISTREATMENT_PROHIBITION",
@@ -398,6 +619,17 @@ def determine_required_evidence_roles(events: List[str], query_lower: str) -> Li
             "FORMATION_EQUALITY_GOOD_FAITH",
             "FORMATION_FREEDOM_LIMITS",
         ])
+    if "CONTRACT_APPENDIX" in events:
+        roles.extend(["CONTRACT_APPENDIX_RULE", "CONTRACT_AMENDMENT_AGREEMENT"])
+    if "INTERNAL_RULE_REGISTRATION" in events:
+        from rag.internal_rules import evidence_ids
+        roles.append("INTERNAL_RULE_COMMENCEMENT")
+        if len(evidence_ids(query_lower)) > 1:
+            roles.extend(["INTERNAL_RULE_REGISTRATION_AUTHORITY", "INTERNAL_RULE_DELEGATED_AUTHORITY"])
+    if "WORK_REASSIGNMENT" in events:
+        roles.append("WORK_REASSIGNMENT_LIMITS")
+    if "WORK_REASSIGNMENT_STOPPAGE" in events:
+        roles.append("WORK_REASSIGNMENT_STOPPAGE_WAGE")
     if "MULTIPLE_CONTRACTS" in events:
         roles.append("MULTIPLE_CONTRACTS_PERMISSION")
         if "OVERTIME_CONSENT" in roles:
@@ -438,7 +670,9 @@ def determine_required_evidence_roles(events: List[str], query_lower: str) -> Li
             roles.append("INSURANCE_FUND_ENTITLEMENT")
 
     if "INSURANCE_CONTRIBUTION" in events or "UNPAID_INSURANCE" in events:
-        roles.append("EMPLOYER_INSURANCE_OBLIGATION")
+        from rag.benefit_evidence import insurance_schemes
+        if insurance_schemes(fold_vietnamese(query_lower)) != {"tu nguyen"} or "UNPAID_INSURANCE" in events:
+            roles.append("EMPLOYER_INSURANCE_OBLIGATION")
 
     if "VOLUNTARY_SOCIAL_INSURANCE_SUPPORT" in events:
         roles.extend([
@@ -449,20 +683,35 @@ def determine_required_evidence_roles(events: List[str], query_lower: str) -> Li
         ])
 
     if "ORDINARY_SICKNESS" in events:
-        roles.extend(["SICKNESS_BENEFIT_DURATION", "SICKNESS_BENEFIT_RATE"])
+        eligibility = asks_sickness_eligibility(query_lower)
+        if eligibility:
+            roles.append("SICKNESS_ELIGIBILITY")
+        if not eligibility or re.search(r"bao nhiêu ngày|mấy ngày|bao lâu|mức hưởng|tỷ lệ|phần trăm", query_lower):
+            roles.extend(["SICKNESS_BENEFIT_DURATION", "SICKNESS_BENEFIT_RATE"])
 
     if "MATERNITY" in events:
+        return_timing = maternity_return_timing(query_lower)
+        if return_timing:
+            roles.append("EARLY_MATERNITY_RETURN" if return_timing == "early" else "JOB_AFTER_MATERNITY")
         has_mat_benefit = any(k in query_lower for k in ["chế độ", "trợ cấp", "tiền thai sản", "hưởng thai sản", "đóng bảo hiểm"])
         has_mat_dismissal = any(k in query_lower for k in [
             "sa thải", "đuổi việc", "chấm dứt", "cắt giảm", "cho nghỉ", "bảo vệ việc làm",
             "không có việc", "sắp xếp việc", "thôi việc", "nghỉ việc", "báo trước", "thỏa thuận"
         ])
-        if has_mat_dismissal:
+        employee_exit = employee_initiates_exit(query_lower)
+        if has_mat_dismissal and not employee_exit:
             roles.append("PREGNANCY_DISMISSAL_PROHIBITION")
         if has_mat_benefit:
             roles.append("MATERNITY_BENEFIT")
-        if not has_mat_benefit and not has_mat_dismissal:
+        if not has_mat_benefit and not has_mat_dismissal and not return_timing:
             roles.append("MATERNITY_BENEFIT")
+        if has_mat_benefit or (not has_mat_dismissal and not return_timing):
+            if any(k in query_lower for k in ["điều kiện", "đối tượng", "có được hưởng"]):
+                roles.append("MATERNITY_ELIGIBILITY")
+            if any(k in query_lower for k in ["mức hưởng", "cách tính", "bao nhiêu tiền", "tính tiền"]):
+                roles.append("MATERNITY_RATE")
+            if any(k in query_lower for k in ["thủ tục", "hồ sơ"]):
+                roles.append("MATERNITY_PROCEDURE")
 
     if "VOCATIONAL_TRAINING" in events:
         if any(k in query_lower for k in ["nghĩa vụ", "kế hoạch", "kinh phí", "trách nhiệm"]):
@@ -478,29 +727,33 @@ def determine_required_evidence_roles(events: List[str], query_lower: str) -> Li
         ])
 
     if "TERMINATION" in events or any(k in query_lower for k in ["sổ bảo hiểm", "trả sổ", "chốt sổ", "trả lại sổ"]):
+        employee_exit, is_employer_initiating_termination = termination_initiators(query_lower)
         if any(k in query_lower for k in ["sổ bảo hiểm", "trả sổ", "chốt sổ", "trả lại sổ"]):
             roles.append("TERMINATION_SETTLEMENT_OBLIGATION")
         if any(k in query_lower for k in ["trợ cấp thôi việc", "thôi việc"]):
             roles.append("TERMINATION_SEVERANCE_ALLOWANCE")
-        elif any(k in query_lower for k in ["trái luật", "bồi thường"]) and not any(
-            k in query_lower for k in ["tôi nghỉ", "nếu nghỉ", "người lao động nghỉ", "xin nghỉ", "muốn nghỉ"]
-        ):
+        elif any(k in query_lower for k in ["trái luật", "bồi thường"]) and (
+            is_employer_initiating_termination or not employee_exit
+        ) and not any(k in query_lower for k in ["nếu nghỉ", "xin nghỉ", "muốn nghỉ"]):
             roles.append("UNLAWFUL_TERMINATION_COMPENSATION")
-
-        is_standalone_employee_exit = not any(
-            ev in events for ev in ["VOCATIONAL_TRAINING", "OCCUPATIONAL_ACCIDENT", "WORKPLACE_INJURY"]
+        is_standalone_employee_exit = (
+            not any(ev in events for ev in ["VOCATIONAL_TRAINING", "OCCUPATIONAL_ACCIDENT", "WORKPLACE_INJURY", "DOMESTIC_WORKER"])
+            and not is_employer_initiating_termination
         )
         has_unpaid_wage_exit = any(k in query_lower for k in [
             "nợ lương", "chậm lương", "không trả lương", "chậm trả lương", "quỵt lương"
         ])
-        if has_unpaid_wage_exit:
+        if has_unpaid_wage_exit and not is_employer_initiating_termination and "DOMESTIC_WORKER" not in events:
             roles.append("EMPLOYEE_NO_NOTICE_EXCEPTION")
             if "EMPLOYEE_NOTICE_REQUIREMENT" in roles:
                 roles.remove("EMPLOYEE_NOTICE_REQUIREMENT")
         elif "MISASSIGNED_WORK_TERMINATION" not in events:
             if is_standalone_employee_exit and any(k in query_lower for k in ["báo trước", "đơn phương", "muốn nghỉ", "xin nghỉ", "nếu nghỉ"]):
                 roles.append("EMPLOYEE_NOTICE_REQUIREMENT")
-        if is_standalone_employee_exit and any(k in query_lower for k in ["phải bồi thường", "bồi thường hai", "bồi thường 2", "không báo trước"]):
+        if is_standalone_employee_exit and (
+            any(k in query_lower for k in ["phải bồi thường", "bồi thường hai", "bồi thường 2", "không báo trước"])
+            or (employee_exit and "bồi thường" in query_lower)
+        ):
             roles.append("EMPLOYEE_UNLAWFUL_TERMINATION_LIABILITY")
 
     if "WAGE_AND_SALARY" in events:
@@ -511,10 +764,12 @@ def determine_required_evidence_roles(events: List[str], query_lower: str) -> Li
             roles.append("WAGE_DEDUCTION_LIMIT")
         if any(k in query_lower for k in ["vi phạm", "xử phạt", "phạt bao nhiêu", "bị phạt", "vi phạm luật nào", "luật nào"]):
             roles.append("UNDERPAYMENT_SANCTION")
-        if any(k in query_lower for k in ["hướng xử lý", "làm sao", "ở đâu", "giải quyết", "khởi kiện", "khiếu nại", "tố cáo"]):
+        if any(k in query_lower for k in ["hướng xử lý", "làm sao", "ở đâu", "khởi kiện", "khiếu nại", "tố cáo"]) or (
+            "giải quyết" in query_lower and (not maternity_return_timing(query_lower) or "tranh chấp" in query_lower)
+        ):
             roles.append("DISPUTE_RESOLUTION_PROCEDURE")
 
-    if "OVERTIME" in events:
+    if "OVERTIME" in events and "UNDER_15_WORKER" not in events and "MINOR_WORKER" not in events:
         roles.extend(["OVERTIME_CONSENT", "OVERTIME_LIMIT"])
 
     if "DISCIPLINE_AND_BONUS" in events:
@@ -565,14 +820,22 @@ class LegalIssueParser:
         actor = route.actor
         intent = route.legal_intent
 
-        if any(k in q_lower for k in ["công ty đơn phương", "người sử dụng lao động đơn phương", "nsdlđ đơn phương", "doanh nghiệp đơn phương", "công ty muốn sa thải", "công ty có quyền", "công ty"]):
+        if any(k in q_lower for k in [
+            "công ty đơn phương", "người sử dụng lao động đơn phương", "nsdlđ đơn phương",
+            "doanh nghiệp đơn phương", "sếp đơn phương", "sếp cho nghỉ", "công ty cho nghỉ",
+            "công ty cho thôi việc", "công ty muốn sa thải", "công ty có quyền",
+        ]):
             actor = "EMPLOYER"
-        elif any(k in q_lower for k in ["người lao động muốn nghỉ", "người lao động đơn phương", "nld muốn nghỉ", "người lao động"]):
+        elif any(k in q_lower for k in [
+            "tôi muốn nghỉ", "em muốn nghỉ", "mình muốn nghỉ", "xin nghỉ",
+            "tôi đơn phương", "người lao động muốn nghỉ", "người lao động đơn phương", "nld muốn nghỉ",
+        ]):
             actor = "EMPLOYEE"
 
-        # Step 2: Extract numeric values and paired units
+        # Step 2: Extract numeric values, comparators, and paired units
         numbers: List[int] = []
         units: List[str] = []
+        numeric_comparators = _extract_numeric_comparators(q_lower)
 
         # Find numbers, filtering out dates (dd/mm/yyyy or dd-mm-yyyy) and question numbering (1. 2. 3.)
         q_no_dates = re.sub(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", "", q_lower)
@@ -597,6 +860,8 @@ class LegalIssueParser:
             units.append("%")
         if any(u in q_lower for u in ["triệu", "nghìn", "tỷ", "vnd"]) or re.search(r"\b\d+\s*đồng\b", q_lower):
             units.append("đồng")
+        if any(u in q_lower for u in ["tuổi", "tuoi"]):
+            units.append("tuổi")
 
         # Step 3: Extract domain qualifiers
         topic = "general"
@@ -626,7 +891,7 @@ class LegalIssueParser:
                     issue_domain = "OCCUPATIONAL_ACCIDENT_DISEASE"
                 elif any(k in q_lower for k in ["bhxh", "bảo hiểm xã hội", "thai sản", "ốm đau"]):
                     issue_domain = "SOCIAL_INSURANCE"
-                elif any(k in q_lower for k in ["hưu", "nghỉ hưu", "tuổi hưu", "135/2020"]):
+                elif any(k in q_lower for k in ["hưu", "nghỉ hưu", "tuổi hưu", "135/2020"]) and "ELDERLY_WORKER" not in legal_events:
                     issue_domain = "RETIREMENT"
                 elif any(k in q_lower for k in ["nước ngoài", "work permit", "giấy phép lao động", "219/2025"]):
                     issue_domain = "FOREIGN_WORKER"
@@ -652,8 +917,11 @@ class LegalIssueParser:
             if any(k in q_lower for k in ["trang bị phương tiện", "huấn luyện", "khám sức khỏe"]):
                 qualifiers.append("safety_duty")
 
-        # Retirement Topics
-        elif issue_domain == "RETIREMENT" or (not forced_domain and any(k in q_lower for k in ["nghỉ hưu", "tuổi hưu", "hưu trí", "135/2020"])):
+        # Retirement Topics (exclude post-retirement re-employment under Điều 148-149)
+        elif (
+            issue_domain == "RETIREMENT"
+            or (not forced_domain and any(k in q_lower for k in ["nghỉ hưu", "tuổi hưu", "hưu trí", "135/2020"]))
+        ) and "ELDERLY_WORKER" not in legal_events:
             topic = "retirement"
             if not forced_domain:
                 issue_domain = "RETIREMENT"
@@ -724,14 +992,10 @@ class LegalIssueParser:
                 qualifiers.append("no_notice_required")
             if any(k in q_lower for k in ["không phải bồi thường", "khong boi thuong"]):
                 qualifiers.append("no_compensation")
-            if any(k in q_lower for k in ["người quản lý doanh nghiệp", "quản lý doanh nghiệp", "giám đốc"]):
-                qualifiers.append("probation_enterprise_manager")
-            elif any(k in q_lower for k in ["cao đẳng", "đại học", "kỹ sư", "cử nhân", "chuyên viên"]):
-                qualifiers.append("probation_college_degree")
-            elif any(k in q_lower for k in ["trung cấp", "công nhân kỹ thuật", "nghiệp vụ"]):
-                qualifiers.append("probation_intermediate")
-            elif any(k in q_lower for k in ["công việc khác", "lao động phổ thông"]):
-                qualifiers.append("probation_other_work")
+            from rag.probation_facts import probation_job_tier
+            job_tier = probation_job_tier(q_lower)
+            if job_tier:
+                qualifiers.append(job_tier)
             if any(k in q_lower for k in ["lương", "tiền lương", "bao nhiêu %", "mức lương"]):
                 action = "probation_salary"
                 qualifiers.append("probation_salary")
@@ -766,8 +1030,16 @@ class LegalIssueParser:
                 if any(k in q_lower for k in ["tiền lãi", "lãi suất", "đền bù"]):
                     qualifiers.append("delayed_interest_compensation")
 
+            # Regional Minimum Wage (Điều 91 BLLĐ & Nghị định 293/2025/NĐ-CP)
+            if "MINIMUM_WAGE" in legal_events or "lương tối thiểu" in q_lower:
+                action = "minimum_wage"
+                qualifiers.append("minimum_wage")
+
             # Overtime pay rate (Điều 98)
-            if any(k in q_lower for k in ["làm thêm", "tăng ca", "đi làm ngày nghỉ", "làm việc vào ngày", "làm ngày lễ", "làm ngày tết", "làm ngày chủ nhật"]):
+            if (
+                _has_overtime_work_signal(q_lower)
+                or any(k in q_lower for k in ["đi làm ngày nghỉ", "làm việc vào ngày", "làm ngày lễ", "làm ngày tết", "làm ngày chủ nhật"])
+            ) and "UNDER_15_WORKER" not in legal_events:
                 action = "overtime_pay_rate"
                 qualifiers.append("overtime_pay_rate")
                 if any(k in q_lower for k in ["ngày thường", "ngay thuong"]):
@@ -803,7 +1075,7 @@ class LegalIssueParser:
                 qualifiers.append("working_hours_reduction")
 
         if any(k in q_lower for k in ["ban đêm", "giờ làm việc ban đêm", "tính từ mấy giờ"]):
-            if any(k in q_lower for k in ["lương", "trả thêm", "%", "bao nhiêu %"]):
+            if not asks_night_work_window(q_lower) and any(k in q_lower for k in ["lương", "trả thêm", "%", "bao nhiêu %"]):
                 topic = "salary"
                 action = "night_work_salary"
                 qualifiers.append("night_work_salary_rate")
@@ -812,24 +1084,57 @@ class LegalIssueParser:
                 action = "night_work_hours"
                 qualifiers.append("night_work_hours")
 
-        if any(k in q_lower for k in ["làm thêm", "lam them", "tăng ca", "tang ca", "giờ làm thêm"]) and "overtime_pay_rate" not in qualifiers:
-            topic = "overtime"
-            action = "overtime_limit"
-            qualifiers.append("overtime")
-            if any(k in q_lower for k in ["trong một ngày", "trong 01 ngày", "một ngày", "theo ngày", "mỗi ngày"]):
-                qualifiers.append("temporal_limit_day")
-            if any(k in q_lower for k in ["trong một tháng", "trong 01 tháng", "một tháng", "theo tháng", "mỗi tháng"]):
-                qualifiers.append("temporal_limit_month")
-            if any(k in q_lower for k in ["trong một năm", "trong 01 năm", "một năm", "theo năm", "mỗi năm"]):
-                qualifiers.append("temporal_limit_year")
-            if any(k in q_lower for k in ["đồng ý", "ép", "bắt", "ép làm thêm"]):
-                qualifiers.append("employee_consent_required")
+        if _has_overtime_work_signal(q_lower) and "overtime_pay_rate" not in qualifiers:
+            if "UNDER_15_WORKER" in legal_events or "MINOR_WORKER" in legal_events:
+                topic = "minor_worker"
+                action = "minor_overtime_limit"
+                qualifiers.append("minor_overtime")
+            else:
+                topic = "overtime"
+                action = "overtime_limit"
+                qualifiers.append("overtime")
+                if any(k in q_lower for k in ["trong một ngày", "trong 01 ngày", "một ngày", "theo ngày", "mỗi ngày"]):
+                    qualifiers.append("temporal_limit_day")
+                if any(k in q_lower for k in ["trong một tháng", "trong 01 tháng", "một tháng", "theo tháng", "mỗi tháng"]):
+                    qualifiers.append("temporal_limit_month")
+                if any(k in q_lower for k in ["trong một năm", "trong 01 năm", "một năm", "theo năm", "mỗi năm"]):
+                    qualifiers.append("temporal_limit_year")
+                if any(k in q_lower for k in ["đồng ý", "ép", "bắt", "ép làm thêm"]):
+                    qualifiers.append("employee_consent_required")
+
+        # Minor workers (< 15 and 15 to under 18, Điều 143-147 BLLĐ)
+        is_u15_flag, is_15_18_flag, is_minor_flag = _detect_minor_worker_flags(q_lower)
+        if is_minor_flag or "MINOR_WORKER" in legal_events:
+            if topic == "general":
+                topic = "minor_worker"
+            special_conditions.append("minor_worker")
+            qualifiers.append("minor_worker")
+            if is_u15_flag or "UNDER_15_WORKER" in legal_events:
+                special_conditions.append("under_15_worker")
+                qualifiers.append("under_15_years_old")
+            elif is_15_18_flag:
+                qualifiers.append("age_15_to_under_18")
+
+        # Domestic workers (giúp việc gia đình, Điều 161-165 BLLĐ & Điều 89 NĐ 145/2020)
+        if "DOMESTIC_WORKER" in legal_events:
+            if topic in {"general", "contract"}:
+                topic = "domestic_worker"
+            special_conditions.append("domestic_worker")
+            qualifiers.append("domestic_worker")
+
+        # Elderly workers (người lao động cao tuổi, Điều 148-149 BLLĐ)
+        if "ELDERLY_WORKER" in legal_events:
+            if topic in {"general", "contract"} or (topic == "salary" and "WAGE_AND_SALARY" not in legal_events):
+                topic = "elderly_worker"
+            special_conditions.append("elderly_worker")
+            qualifiers.append("elderly_worker")
 
         # Contract definition & types (Điều 13, 20)
         if any(k in q_lower for k in ["hợp đồng lao động", "hđlđ", "hợp đồng xác định thời hạn", "hợp đồng không xác định"]):
             if topic == "general":
                 topic = "contract"
-            if any(k in q_lower for k in ["là gì", "khái niệm", "thế nào là"]):
+            if re.search(r"\b(?:khái niệm(?: về| của)?|định nghĩa(?: về)?|thế nào là) (?:hợp đồng lao động|hđlđ)\b|"
+                         r"\b(?:hợp đồng lao động|hđlđ) (?:là gì|được (?:hiểu|định nghĩa) (?:như )?thế nào)\b", q_lower):
                 action = "contract_definition"
                 qualifiers.append("contract_definition")
             if any(k in q_lower for k in ["mấy loại", "các loại", "phân loại"]):
@@ -841,7 +1146,8 @@ class LegalIssueParser:
                 qualifiers.append("contract_auto_indefinite_b")
 
         # Contract duration / term in query
-        if any(k in q_lower for k in ["dưới 12 tháng", "dưới 1 năm", "dưới 01 năm", "ít hơn 12 tháng"]):
+        term_context = any(k in q_lower for k in ["hợp đồng", "hđlđ", "thời hạn", "báo trước"])
+        if term_context and any(k in q_lower for k in ["dưới 12 tháng", "dưới 1 năm", "dưới 01 năm", "ít hơn 12 tháng"]):
             qualifiers.append("contract_under_12_months")
         else:
             q_for_term = re.sub(
@@ -850,7 +1156,7 @@ class LegalIssueParser:
                 q_lower,
             )
             m_term = re.search(r"(\d+)\s*(năm|tháng)", q_for_term)
-            if m_term:
+            if m_term and term_context:
                 num = int(m_term.group(1))
                 unit = m_term.group(2)
                 months = num * 12 if unit == "năm" else num
@@ -862,7 +1168,7 @@ class LegalIssueParser:
             qualifiers.append("contract_indefinite")
 
         # Personal leave with pay (Điều 115)
-        if any(k in q_lower for k in ["kết hôn", "lấy vợ", "lấy chồng"]):
+        if any(k in q_lower for k in ["kết hôn", "lấy vợ", "lấy chồng"]) and asks_family_leave(q_lower):
             topic = "personal_leave"
             action = "marriage_leave"
             qualifiers.append("marriage_leave_paid")
@@ -922,7 +1228,7 @@ class LegalIssueParser:
         ]):
             special_conditions.append("female_maternity")
             qualifiers.append("female_maternity_protection")
-            if any(k in q_lower for k in ["tháng thứ 7", "tháng thứ 07", "7 tháng"]):
+            if re.search(r"(?:mang thai|thai kỳ|có thai)\s*(?:được\s*|ở\s*|từ\s*|tháng\s*thứ\s*)?0?7\b|thai\s+tháng\s+thứ\s+0?7\b", q_lower):
                 qualifiers.append("pregnancy_month_7")
             if any(k in q_lower for k in ["sa thải", "kỷ luật", "đuổi việc", "chấm dứt", "cắt giảm", "thôi việc"]):
                 qualifiers.append("no_discipline_maternity")
@@ -966,7 +1272,7 @@ class LegalIssueParser:
         ]):
             qualifiers.append("statutory_employee_rights")
 
-        # Mandatory social insurance for contracts >= 1 month (BLLĐ Điều 168k1, Luật BHXH Điều 2k1a, Điều 21)
+        # Mandatory social insurance for contracts >= 1 month (BLLĐ Điều 168k1, Luật BHXH Điều 2k1a, Điều 13)
         if any(k in q_lower for k in ["đóng bảo hiểm", "tham gia bảo hiểm", "trách nhiệm như nào trong việc đóng bảo hiểm", "trách nhiệm trong việc đóng bảo hiểm", "trách nhiệm đóng bảo hiểm"]) and any(k in q_lower for k in ["01 tháng", "1 tháng", "từ 1 tháng", "từ 01 tháng"]):
             qualifiers.append("mandatory_insurance_1_month")
             if "EMPLOYER_INSURANCE_OBLIGATION" not in required_evidence_roles:
@@ -993,14 +1299,10 @@ class LegalIssueParser:
         if context_facts:
             qual = context_facts.get("qualification")
             if qual:
-                if any(k in qual.lower() for k in ["cao đẳng", "đại học"]):
-                    qualifiers.append("probation_college_degree")
-                elif "trung cấp" in qual.lower():
-                    qualifiers.append("probation_intermediate")
-                elif "quản lý" in qual.lower():
-                    qualifiers.append("probation_enterprise_manager")
-                elif "công việc khác" in qual.lower() or "phổ thông" in qual.lower():
-                    qualifiers.append("probation_other_work")
+                from rag.probation_facts import probation_job_tier
+                job_tier = probation_job_tier(str(qual))
+                if job_tier and job_tier not in qualifiers:
+                    qualifiers.append(job_tier)
             term = context_facts.get("contract_term")
             if term:
                 term_str = str(term).lower()
@@ -1032,6 +1334,32 @@ class LegalIssueParser:
         internship_status = "UNKNOWN"
         payment_issue = False
         material_facts: Dict[str, Any] = {}
+        if numeric_comparators:
+            material_facts["numeric_comparators"] = numeric_comparators
+            for comp in numeric_comparators:
+                if comp["unit"] == "tuổi" and comp["op"] == "<" and comp["value"] == 15 and is_u15_flag:
+                    material_facts["worker_age_comparator"] = "<15"
+                elif comp["unit"] == "tuổi" and comp["op"] == "<=" and comp["value"] <= 14 and is_u15_flag:
+                    material_facts["worker_age_comparator"] = "<15"
+                elif comp["unit"] == "tuổi" and comp["op"] == ">=" and comp["value"] >= 15 and is_15_18_flag:
+                    material_facts["worker_age_comparator"] = "15_to_under_18"
+        if is_u15_flag:
+            material_facts.setdefault("worker_age_comparator", "<15")
+            material_facts["worker_age_group"] = "UNDER_15"
+        elif is_15_18_flag:
+            material_facts["worker_age_group"] = "FROM_15_TO_UNDER_18"
+        elif is_minor_flag:
+            material_facts["worker_age_group"] = "MINOR"
+        if "DOMESTIC_WORKER" in legal_events:
+            material_facts["special_worker_regime"] = "DOMESTIC_WORKER"
+        if "ELDERLY_WORKER" in legal_events:
+            material_facts["special_worker_regime"] = "ELDERLY_WORKER"
+        if "MINIMUM_WAGE" in legal_events:
+            m_reg = re.search(r"\bvùng\s*(iv|iii|ii|i|1|2|3|4)(?!\w)", q_lower)
+            if m_reg:
+                reg_map = {"1": "I", "2": "II", "3": "III", "4": "IV"}
+                raw_reg = m_reg.group(1).upper()
+                material_facts["minimum_wage_region"] = reg_map.get(raw_reg, raw_reg)
 
         # 1. Payment issue detection
         if any(k in q_lower for k in [
@@ -1070,7 +1398,7 @@ class LegalIssueParser:
             material_facts["has_subordination"] = True
 
         # 5. Relationship / Arrangement classification
-        if any(k in q_lower for k in ["thực tập", "sinh viên thực tập", "thực tập sinh"]):
+        if "thực tập" in q_lower and not employer_secondment(q_lower):
             internship_status = "POSSIBLE"
             material_facts["claimed_label"] = "internship"
             if any(k in q_lower for k in ["trường", "đại học", "giấy giới thiệu", "thỏa thuận thực tập", "đồ án"]):

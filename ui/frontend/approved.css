@@ -263,6 +263,11 @@
 .citation summary span { display:flex; flex-direction:column; gap:2px; }
 .citation summary svg { color:var(--red); width:17px; height:17px; }
 .citation summary small { color:#8b641d; font-size:12px; }
+.retrieval-trace { margin:10px 0; font-size:13px; }
+.retrieval-trace summary { cursor:pointer; }
+.retrieval-trace small { display:block; color:var(--muted); }
+.retrieval-trace li { margin-block:8px; }
+.retrieval-trace li p { margin:3px 0; overflow-wrap:anywhere; }
 .citation p { margin-top:8px; font-size:13px; }
 .citation blockquote { white-space:pre-wrap; margin:8px 0; padding-left:12px; border-left:3px solid var(--gold); line-height:1.55; font-size:13px; }
 .citation-links { display:flex; flex-wrap:wrap; gap:12px; margin-top:8px; }

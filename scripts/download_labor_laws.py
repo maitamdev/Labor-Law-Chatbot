@@ -78,10 +78,9 @@ DOCUMENTS = [
         "category": "core",
         "include_in_rag": True,
         "source_page":
-            "https://vbpl.vn/TW/Pages/vbpq-van-ban-goc.aspx?ItemID=146696",
+            "https://tthc.hue.gov.vn/Content/Vanban/chitiet?iVanBan=3740",
         "pdf_url":
-            "https://vbpl-bientap-gateway.moj.gov.vn/api/qtdc/public/doc/minio/buckets/"
-            "vbpl/146696/VanBanGoc_TT%2010%202020%20BL%C4%90TBXH.pdf/download",
+            "https://tthc.hue.gov.vn/upload/images/vbqp/VanBanGoc_TT%2010%202020%20BL%C4%90TBXH.pdf",
     },
 
     {
@@ -210,7 +209,7 @@ DOCUMENTS = [
         "filename": "09_06_2021_TT_BLDTBXH_BHXH.pdf",
         "category": "core",
         "include_in_rag": True,
-        "source_page": "https://vbpl.vn/TW/Pages/vbpq-van-ban-goc.aspx?ItemID=151294",
+        "source_page": "https://congbao.chinhphu.vn/van-ban/thong-tu-so-06-2021-tt-bldtbxh-34037/36323.htm",
         "pdf_url": (
             "https://vbpl-bientap-gateway.moj.gov.vn/api/qtdc/public/doc/minio/buckets/vbpl/"
             "151294/VanBanGoc_TT%2006%202021%20L%C4%90TBXH.pdf/download"
@@ -222,7 +221,7 @@ DOCUMENTS = [
         "filename": "10_11_2020_TT_BLDTBXH_Phan_Loai_Nghe.pdf",
         "category": "core",
         "include_in_rag": True,
-        "source_page": "https://vbpl.vn/bolaodong/Pages/vbpq-toanvan.aspx?ItemID=146697",
+        "source_page": "https://congbao.chinhphu.vn/van-ban/thong-tu-so-11-2020-tt-bldtbxh-33183.htm",
         "pdf_url": (
             "https://vbpl-bientap-gateway.moj.gov.vn/api/qtdc/public/doc/minio/buckets/vbpl/"
             "146697/VanBanGoc_TT%2011%202020%20BL%C4%90TBXH.pdf/download"

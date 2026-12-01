@@ -10,8 +10,9 @@ from pathlib import Path
 
 from streamlit.components.v2 import component
 
-from app.admin_service import AUDIT_LABELS, VIETNAM_TIME, audit_day, audit_details, audit_search_text
-from ui.components.approved_layout import esc, icon, sprite
+from app.admin_service import AUDIT_LABELS, audit_day, audit_details, audit_search_text
+from config.settings import VIETNAM_TIME
+from ui.components.approved_layout import esc, icon, sprite, surface_script
 
 FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
 ADMIN_NAV = [
@@ -31,6 +32,7 @@ PORTAL_VIEWS = {x[0] for x in ADMIN_NAV} | {
     "account-password",
     "account-password-success",
     "account-recovery",
+    "account-invite-accept",
     "account-reset-success",
     "account-link-confirm",
     "account-link-error",
@@ -39,9 +41,13 @@ PORTAL_VIEWS = {x[0] for x in ADMIN_NAV} | {
 }
 
 
-def btn(label, route="", action="", id="", kind="secondary", confirm=""):
+def button_target(route="", action="", confirm=""):
     attrs = f'data-route="{esc(route)}"' if route else f'data-action="{esc(action)}"'
-    return f'<button type="button" class="btn {esc(kind)}" {attrs} data-id="{esc(id)}" {f"data-confirm={chr(34)}{esc(confirm)}{chr(34)}" if confirm else ""}>{esc(label)}</button>'
+    return attrs + (f' data-confirm="{esc(confirm)}"' if confirm else "")
+
+
+def btn(label, route="", action="", id="", kind="secondary", confirm="", *, glyph=""):
+    return f'<button type="button" class="btn {esc(kind)}" {button_target(route, action, confirm)} data-id="{esc(id)}">{icon(glyph) if glyph else ""}{esc(label)}</button>'
 
 
 def badge(label, tone="neutral"):
@@ -139,7 +145,7 @@ def status(value):
 
 def admin_shell(
     view, profile, title, subtitle, body, actions="", message="", error="", workspace="Không gian quản trị",
-    pending_feedback=0,
+    pending_feedback: int | None = None,
 ):
     active = {"admin-user-detail": "admin-users", "admin-document-add": "admin-documents"}.get(view, view)
     nav = "".join(
@@ -409,7 +415,7 @@ def document_form(data, selected=""):
         + (
             form(
                 "admin_document_approve",
-                hidden("id", doc["id"])
+                hidden("id", doc["id"]) + hidden("updated_at", doc.get("updated_at", ""))
                 + '<label class="check-label"><input type="checkbox" name="confirmed" required>Tôi đã kiểm tra nguồn, hiệu lực và nội dung văn bản.</label>',
                 "Duyệt & lập chỉ mục",
                 "Xác nhận duyệt văn bản và tạo tiến trình lập chỉ mục?",
@@ -513,6 +519,7 @@ def job_result(job):
 
 
 def operations_page(data):
+    from app import answer_cache
     from app.admin_jobs import active_index
     from config.settings import OLLAMA_MODEL, OLLAMA_NUM_CTX, OLLAMA_NUM_PREDICT
 
@@ -531,12 +538,19 @@ def operations_page(data):
     cards = panel(
         "Mô hình AI",
         modelstate,
-        f'<div class="portal-form-pad"><h3>{esc(OLLAMA_MODEL)}</h3><p class="muted">Context {OLLAMA_NUM_CTX} · Tối đa {OLLAMA_NUM_PREDICT} token</p></div>',
+        f'<div class="portal-form-pad"><h3>{esc(checked.get("model") or OLLAMA_MODEL)}</h3><p class="muted">Context {OLLAMA_NUM_CTX} · Tối đa {OLLAMA_NUM_PREDICT} token</p></div>',
     ) + panel(
         "Kho tri thức",
         "ChromaDB · BM25 · Neo4j",
         f'<div class="portal-form-pad"><strong>{esc((active_index() or {}).get("version", "Bộ chỉ mục v3"))}</strong><p class="muted">Chỉ chuyển phiên bản sau khi xây dựng hoàn tất.</p></div>',
     )
+    indexes = checked.get("indexes")
+    if isinstance(indexes, dict):
+        cards += panel("Đối chiếu chỉ mục", "Số đoạn luật trong lần kiểm tra gần nhất",
+                       '<div class="portal-form-pad">'
+                       + badge("Khớp số lượng" if indexes.get("index_counts_match") else "Cần kiểm tra dữ liệu", "success" if indexes.get("index_counts_match") else "warning")
+                       + f'<p>Nguồn: {esc(indexes.get("corpus_chunks", 0))} · BM25: {esc(indexes.get("bm25_chunks", 0))} · Chroma: {esc(indexes.get("chroma_chunks", 0))}</p>'
+                       + f'<p class="muted">Kiểm tra lúc {date(checked.get("checked_at"))}. Khớp số lượng chưa xác nhận nội dung pháp luật còn hiệu lực.</p></div>')
 
     def ms(key):
         return f"{stats[key] / 1000:.1f} s" if stats.get(key) is not None else "Chưa có số đo"
@@ -545,6 +559,15 @@ def operations_page(data):
         "Hiệu năng thực tế",
         "7 ngày · tài khoản đăng nhập",
         f'<div class="performance"><span><small>Trung vị</small><strong>{ms("median_ms")}</strong></span><span><small>P95</small><strong>{ms("p95_ms")}</strong></span></div>',
+    )
+    cache = answer_cache.stats()
+    cards += panel(
+        "Bộ nhớ đệm câu trả lời", "Tiến trình hiện tại · câu hỏi đầu tiên · riêng theo tài khoản",
+        '<div class="portal-form-pad">'
+        + f'<strong>{cache["entries"]} / {cache["capacity"]} câu trả lời</strong>'
+        + f'<p class="muted">Tỷ lệ dùng lại: {cache["hit_rate"]}% · {cache["hits"]} lượt trúng · {cache["misses"]} lượt cần xử lý</p>'
+        + f'<p class="muted">{"Đang bật" if cache["enabled"] else "Đang tắt"} · Hết hạn sau {cache["ttl_seconds"] // 3600} giờ. Tự tách theo phiên bản kho luật và ngày áp dụng.</p>'
+        + btn("Làm mới bộ nhớ đệm", action="admin_cache_clear") + '</div>',
     )
     return (
         '<div class="health-grid">'
@@ -679,8 +702,79 @@ def privacy_page(data):
     return export + shared + erase
 
 
+def profile_section_heading(glyph, title, description):
+    return f'<header class="profile-section-heading">{icon(glyph)}<div><h2>{esc(title)}</h2><p>{esc(description)}</p></div></header>'
+
+
+def profile_security_row(glyph, title, description, *, route="", action="", confirm=""):
+    key = esc(route or action)
+    return f"""<button type="button" class="profile-security-option" {button_target(route, action, confirm)}
+        aria-labelledby="{key}-title" aria-describedby="{key}-description">
+      {icon(glyph)}
+      <span class="profile-option-text"><strong id="{key}-title">{esc(title)}</strong>
+        <span id="{key}-description">{esc(description)}</span></span>
+      <span aria-hidden="true" class="profile-option-action">{esc(title)}</span>
+      {icon("chevron-right")}
+    </button>"""
+
+
+def profile_overview(profile, message, error):
+    full_name = (profile.get("full_name") or "").strip()
+    email = profile.get("email") or ""
+    local, at, domain = email.rpartition("@")
+    masked = f"{local[:1]}••••{local[-1:] if len(local) > 3 else ''}@{domain}" if at and local else "••••"
+    initials = "".join(word[0] for word in full_name.split()[-2:]).upper() or email[:1].upper()
+    verified = ""
+    if profile.get("email_verified") is True:
+        verified = f'<span class="profile-verified">{icon("circle-check")}Đã xác minh</span>'
+    elif profile.get("email_verified") is False:
+        verified = '<span class="profile-unverified">Email chưa xác minh</span>'
+    email_details = f"""<details class="profile-email"><summary title="Hiện hoặc ẩn địa chỉ email đầy đủ">
+        <span class="profile-email-mask">{esc(masked)}</span><span class="profile-email-hide">Ẩn địa chỉ email</span>
+        {icon("chevron-right")}</summary><p>{esc(email)}</p></details>""" if email else ""
+    name_input = field("Họ và tên", "full_name", full_name, extra='autocomplete="name" minlength="2" maxlength="100"')
+    admin_link = btn("Về trang quản trị", "admin-dashboard") if profile.get("role") == "admin" else ""
+    return f"""<div class="profile-page account-overview" data-account-view="account-profile">
+      <header class="profile-brandbar"><div class="profile-wrap">{brand()}{admin_link}</div></header>
+      <main class="profile-wrap profile-overview-main">
+        <div class="profile-intro">
+          <div><p class="profile-kicker">Tài khoản</p><h1>Quản lý tài khoản</h1>
+            <p class="profile-lead">Thông tin cá nhân, bảo mật và quyền riêng tư của bạn.</p></div>
+          {btn("Quay lại trò chuyện", "chat", kind="profile-back", glyph="message-circle")}
+        </div>
+        {notice(error, True)}{notice(message, success=True)}
+        <div class="profile-columns">
+          <div class="profile-column">
+            <section class="profile-card">
+              {profile_section_heading("user", "Hồ sơ cá nhân", "Quản lý tên hiển thị và thông tin tài khoản.")}
+              <div class="profile-identity">
+                <span class="profile-initials" aria-hidden="true">{esc(initials)}</span>
+                <div><h3>{esc(full_name or "Tài khoản của tôi")}</h3>{email_details}{verified}</div>
+              </div>
+              {form("account_update_profile", name_input)}
+            </section>
+            <section class="profile-card profile-history">
+              {profile_section_heading("lock", "Lịch sử và dữ liệu", "Lịch sử trò chuyện được lưu riêng theo tài khoản.")}
+              {btn("Xem lịch sử trò chuyện", "chat-history", kind="profile-history-option", glyph="message-circle")}
+              {btn("Xuất lịch sử của tôi", action="account_export_history", kind="profile-history-option", glyph="download")}
+            </section>
+          </div>
+          <div class="profile-column">
+            <section class="profile-card profile-security">
+              {profile_section_heading("shield", "Bảo mật", "Mật khẩu, phiên đăng nhập và dữ liệu tài khoản.")}
+              <p class="profile-session">{icon("circle-check")}Phiên hiện tại đang hoạt động</p>
+              {profile_security_row("lock", "Đổi mật khẩu", "Cập nhật mật khẩu của tài khoản.", route="account-password")}
+              {profile_security_row("device-desktop", "Đăng xuất phiên khác", "Thu hồi quyền làm mới phiên trên các thiết bị khác.", action="account_logout_others", confirm="Thu hồi các phiên đăng nhập khác?")}
+              {profile_security_row("database", "Quản lý dữ liệu của tôi", "Quản lý lịch sử và phản hồi bạn đã gửi.", route="account-privacy")}
+            </section>
+            {btn("Đăng xuất", action="logout", kind="profile-signout", glyph="logout")}
+          </div>
+        </div>
+      </main>
+    </div>"""
+
+
 def account_page(profile, view, message="", error="", recovery=False, data=None):
-    name = profile.get("full_name") or profile.get("email", "")
     if view == "account-privacy":
         content = privacy_page(data or {})
     elif view in {"account-password-success", "account-reset-success"}:
@@ -724,36 +818,22 @@ def account_page(profile, view, message="", error="", recovery=False, data=None)
             f'<div class="portal-form-pad">{form("account_reset_password" if recovery else "account_change_password", inputs, "Lưu mật khẩu mới")}{help}</div>',
         )
     else:
-        person = f'<div class="profile-person"><span class="avatar extra rose">{esc("".join(w[0] for w in name.split()[-2:]).upper())}</span><div><h2>{esc(name)}</h2><p>{esc(profile.get("email"))}</p>{badge("Email đã xác minh", "success")}</div></div>'
-        content = panel(
-            "Hồ sơ cá nhân",
-            "Quản lý tên hiển thị và thông tin tài khoản.",
-            person
-            + '<div class="portal-form-pad">'
-            + form("account_update_profile", field("Họ và tên", "full_name", profile.get("full_name", "")), "Lưu hồ sơ")
-            + "</div>",
-        )
-        content += panel(
-            "Bảo mật tài khoản",
-            "Mật khẩu được xử lý bởi Supabase Auth.",
-            '<div class="setting-row"><div><strong>Mật khẩu</strong><p>Cập nhật mật khẩu của tài khoản.</p></div>'
-            + btn("Đổi mật khẩu", "account-password")
-            + '</div><div class="setting-row"><div><strong>Phiên đăng nhập khác</strong><p>Thu hồi quyền làm mới phiên trên thiết bị khác.</p></div>'
-            + btn("Đăng xuất phiên khác", action="account_logout_others", confirm="Thu hồi các phiên đăng nhập khác?")
-            + '</div><div class="setting-row"><div><strong>Quyền riêng tư</strong><p>Chỉ bạn có quyền đọc lịch sử chat của mình.</p></div>'
-            + btn("Quản lý dữ liệu của tôi", "account-privacy")
-            + "</div>",
-        )
+        return profile_overview(profile, message, error)
     back = "admin-dashboard" if profile.get("role") == "admin" else "home"
-    if view == "account-privacy":
+    if view in {"account-password", "account-privacy"}:
         back = "account-profile"
-    heading = '<div class="page-heading"><div><h1>Tài khoản của bạn</h1><p>Thông tin cá nhân, bảo mật và quyền riêng tư.</p></div></div>' if view == "account-profile" else ""
-    return f'<div class="profile-page" data-account-view="{esc(view)}"><header class="profile-header">{brand()}{btn("Quay lại", back)}</header><main class="profile-main">{heading}{notice(error, True)}{notice(message, success=True)}{content}<div class="profile-footer"><p>Không chia sẻ mật khẩu hoặc liên kết khôi phục với người khác.</p>{btn("Đăng xuất", action="logout") if profile else ""}</div></main></div>'
+    return f'<div class="profile-page" data-account-view="{esc(view)}"><header class="profile-header">{brand()}{btn("Quay lại", back)}</header><main class="profile-main">{notice(error, True)}{notice(message, success=True)}{content}<div class="profile-footer"><p>Không chia sẻ mật khẩu hoặc liên kết khôi phục với người khác.</p>{btn("Đăng xuất", action="logout") if profile else ""}</div></main></div>'
 
 
 def portal_markup(view, profile=None, data=None, selected="", message="", error="", backups=None, link_type=""):
     profile = profile or {}
     data = data or {}
+    if view == "account-invite-accept":
+        return ('<div class="profile-page"><main class="profile-main">'
+                + panel("Hoàn tất lời mời quản trị viên",
+                        "Mật khẩu của bạn đã được lưu. Bấm tiếp tục để kiểm tra và hoàn tất việc nhận quyền.",
+                        notice(error, True) + btn("Tiếp tục nhận lời mời", action="account_accept_invite", kind="primary")
+                        + btn("Về trợ lý AI", "home")) + '</main></div>')
     if view in {"account-link-confirm", "account-link-error"}:
         if link_type == "recovery":
             title = "Xác nhận đặt lại mật khẩu"
@@ -790,7 +870,7 @@ def portal_markup(view, profile=None, data=None, selected="", message="", error=
             + notice("Chưa cấu hình Supabase. Chế độ khách vẫn hoạt động.")
             + panel(
                 "Thiết lập một lần",
-                "Hướng dẫn đầy đủ tại docs/SUPABASE_SETUP.md.",
+                "Hướng dẫn đầy đủ tại README.md (mục Supabase).",
                 '<ol class="setup-steps"><li>Tạo project Supabase và chạy lần lượt các SQL migration trong thư mục supabase/migrations.</li><li>Điền URL và publishable key vào .streamlit/secrets.toml.</li><li>Cấu hình email, đường dẫn xác thực và tài khoản admin đầu tiên.</li><li>Khởi động lại ứng dụng.</li></ol>',
             )
             + "</main></div>"
@@ -844,15 +924,14 @@ def portal_markup(view, profile=None, data=None, selected="", message="", error=
         message,
         error,
         settings.get("workspace_name", "Không gian quản trị"),
-        pending_feedback=(data.get("stats") or {}).get("pending_feedback", 0),
+        pending_feedback=(data.get("stats") or {}).get("pending_feedback", data.get("pending_feedback")),
     )
 
 
 @lru_cache(maxsize=1)
 def get_portal_surface():
     css = (
-        ((FRONTEND / "portal.css").read_text(encoding="utf-8")
-         + "\n" + (FRONTEND / "admin.css").read_text(encoding="utf-8"))
+        "\n".join((FRONTEND / filename).read_text(encoding="utf-8") for filename in ("portal.css", "admin.css", "profile.css"))
         .replace(":root", ":host")
         .replace("'/ui/static/approved-homepage.png'", "'/app/static/approved-homepage.png'")
     )
@@ -860,63 +939,21 @@ def get_portal_surface():
         "vietlabor_account_admin_v5_4",
         html='<div class="portal-mount"></div>',
         css=css,
-        js=(FRONTEND / "portal.js").read_text(encoding="utf-8"),
+        js=surface_script("portal.js"),
         isolate_styles=True,
     )
 
 
 def build_client_views(view, profile=None, data=None, backups=None):
-    if not profile or not isinstance(profile, dict) or not profile.get("id"):
+    # Only these two screens can be built from the signed-in profile alone.
+    # Lists, privacy data and operations polling must reflect the requested page.
+    if view not in {"account-profile", "account-password"} or not profile or not profile.get("id"):
         return {}
-    if view in {
-        "account-link-confirm",
-        "account-link-error",
-        "account-recovery",
-        "account-password-success",
-        "account-reset-success",
-        "setup",
-        "access-denied",
-    }:
-        return {}
-    data = data or {}
-    backups = backups or []
-    views = {}
-    for acct_view in ("account-profile", "account-privacy", "account-password"):
-        views[acct_view] = portal_markup(view=acct_view, profile=profile, data=data, backups=backups)
-    if profile.get("role") == "admin":
-        for adm_view in (
-            "admin-dashboard",
-            "admin-users",
-            "admin-documents",
-            "admin-document-add",
-            "admin-feedback",
-            "admin-operations",
-            "admin-audit",
-            "admin-settings",
-        ):
-            views[adm_view] = portal_markup(view=adm_view, profile=profile, data=data, backups=backups)
-        for u in (data.get("profiles") or [])[:100]:
-            uid = u.get("id")
-            if uid:
-                views[f"admin-user-detail:{uid}"] = portal_markup(
-                    view="admin-user-detail", profile=profile, data=data, selected=uid, backups=backups
-                )
-        for d in (data.get("legal_documents") or [])[:100]:
-            did = d.get("id")
-            if did:
-                views[f"admin-document-add:{did}"] = portal_markup(
-                    view="admin-document-add", profile=profile, data=data, selected=did, backups=backups
-                )
-        for r in (data.get("feedback") or [])[:100]:
-            fid = r.get("id")
-            if fid:
-                views[f"admin-feedback:{fid}"] = portal_markup(
-                    view="admin-feedback", profile=profile, data=data, selected=fid, backups=backups
-                )
-    return views
+    return {name: portal_markup(view=name, profile=profile) for name in ("account-profile", "account-password")}
 
 
 def render_portal(on_action_change=None, **kwargs):
+    browser_view = kwargs.pop("browser_view", None)
     download = kwargs.pop("download", None)
     poll_after = kwargs.pop("poll_after", 0)
     form_draft = kwargs.pop("form_draft", None)
@@ -928,6 +965,7 @@ def render_portal(on_action_change=None, **kwargs):
     )
     return get_portal_surface()(
         data={
+            "browser_view": browser_view,
             "markup": portal_markup(**kwargs),
             "views": views,
             "selected": str(kwargs.get("selected") or ""),
@@ -957,9 +995,10 @@ def auth_dialog_markup():
         <button class="auth-submit" type="submit"><span>Đăng nhập</span>{icon("chevron-right")}</button>
       </form>
       <p class="auth-switch auth-login-only">Chưa có tài khoản? <button type="button" data-auth-mode="register">Tạo tài khoản</button></p>
+      <p class="auth-switch auth-register-only"><button type="button" data-dialog="policy">Chính sách dữ liệu</button> · <button type="button" data-dialog="terms">Điều khoản sử dụng</button></p>
       <p class="auth-switch auth-register-only">Đã có tài khoản? <button type="button" data-auth-mode="login">Đăng nhập</button></p>
       <p class="auth-switch auth-forgot-only"><button type="button" data-auth-mode="login">Quay lại đăng nhập</button></p>
       <p class="auth-switch auth-sent-only"><button type="button" data-auth-mode="forgot">Nhập email khác</button></p>
       <div class="auth-divider"><span>hoặc</span></div><button type="button" class="auth-guest" data-auth-close>Tiếp tục với tư cách khách</button>
-      <p class="auth-privacy">Lịch sử riêng cho từng tài khoản. Không có đăng ký admin công khai.</p>
+      <p class="auth-privacy">Sau khi đăng nhập, bạn sẽ thấy lịch sử riêng của mình. Trò chuyện ở chế độ khách chỉ được giữ trong phiên khách.</p>
     </dialog>"""

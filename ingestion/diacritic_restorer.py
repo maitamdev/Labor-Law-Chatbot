@@ -250,11 +250,33 @@ class LegalDiacriticRestorer:
         (re.compile(r'\blinh\s+vyc\b', re.IGNORECASE), 'lĩnh vực'),
         (re.compile(r'\blao\s+dong\s+dien\s+t[\'r]r?\b', re.IGNORECASE), 'lao động điện tử'),
         (re.compile(r'\bdi[eé]n\s+t[\'r]r?\b', re.IGNORECASE), 'điện tử'),
-        (re.compile(r'\bnen\s+tang\b', re.IGNORECASE), 'Nền tảng'),
+        (re.compile(r'\bnen\s+tang\b', re.IGNORECASE), 'nền tảng'),
         (re.compile(r'\bthoi\s+han\s+nang\s+luong\b', re.IGNORECASE), 'thời hạn nâng lương'),
+        (re.compile(r'\bkeo\s+dai\s+thoi\s+han\s+nang\s+luong\b', re.IGNORECASE), 'kéo dài thời hạn nâng lương'),
         (re.compile(r'\bkhong\s+qua\s+(\d+)\s+thang\b', re.IGNORECASE), r'không quá \1 tháng'),
         (re.compile(r'\bma\s+dinh\s+danh\b', re.IGNORECASE), 'mã định danh'),
         (re.compile(r'\blaodong\b', re.IGNORECASE), 'lao động'),
+        (re.compile(r'\bkhien\s+trach\b', re.IGNORECASE), 'khiển trách'),
+        (re.compile(r'\bcach\s+chuc\b', re.IGNORECASE), 'cách chức'),
+        (re.compile(r'\bsa\s+thai\b', re.IGNORECASE), 'sa thải'),
+        (re.compile(r'\bthu\s+viec\b', re.IGNORECASE), 'thử việc'),
+        (re.compile(r'\btra\s+luong\b', re.IGNORECASE), 'trả lương'),
+        (re.compile(r'\bvung\s+(I{1,3}|IV)\b', re.IGNORECASE), r'Vùng \1'),
+        (re.compile(r'\bdong\s*/\s*thang\b', re.IGNORECASE), 'đồng/tháng'),
+        (re.compile(r'\bdong\s*/\s*gio\b', re.IGNORECASE), 'đồng/giờ'),
+        (re.compile(r'\bdong\s*/\s*ngay\b', re.IGNORECASE), 'đồng/ngày'),
+        (re.compile(r'(\d[\d\.]*)\s+dong\s+den\b', re.IGNORECASE), r'\1 đồng đến'),
+        (re.compile(r'(\d[\d\.]*)\s+dong\b', re.IGNORECASE), r'\1 đồng'),
+        (re.compile(r'\bdoi\s+voi\b', re.IGNORECASE), 'đối với'),
+        (re.compile(r'\btai\s+khoan\s+dinh\s+danh\s+dien\s+tu\b', re.IGNORECASE), 'tài khoản định danh điện tử'),
+        (re.compile(r'\bchu\s+tai\s+khoan\b', re.IGNORECASE), 'chủ tài khoản'),
+        (re.compile(r'\bbi\s+khoa\b', re.IGNORECASE), 'bị khóa'),
+        (re.compile(r'\bquy\s+dinh\s+tai\s+khoan\s+(\d+[a-z]?)\s+dieu\s+nay\b', re.IGNORECASE), r'quy định tại khoản \1 Điều này'),
+        (re.compile(r'\bquy\s+dinh\s+tai\s+khoan\s+(\d+[a-z]?)\b', re.IGNORECASE), r'quy định tại khoản \1'),
+        (re.compile(r'\bgiao\s+ket\s+hop\s+dong\b', re.IGNORECASE), 'giao kết hợp đồng'),
+        (re.compile(r'\btren\s+nen\s+tang\b', re.IGNORECASE), 'trên Nền tảng'),
+        (re.compile(r'\btheo\s+cac\s+dieu,\s*khoan\b', re.IGNORECASE), 'theo các điều, khoản'),
+        (re.compile(r'\btheo\s+các\s+điều,\s*khoan\b', re.IGNORECASE), 'theo các điều, khoản'),
 
         # Single OCR word artifacts -> standard equivalent
         (re.compile(r'\bsur\b', re.IGNORECASE), 'sử'),
@@ -313,158 +335,27 @@ class LegalDiacriticRestorer:
         (re.compile(r'\blgi\b', re.IGNORECASE), 'lợi'),
     ]
 
-    # Tier 3: Unambiguous Single-Word Legal Lexicon (applied ONLY when word lacks accents)
+    # Tier 3: Unambiguous Single-Word Legal Lexicon (applied ONLY when word lacks accents
+    # AND cannot legitimately appear unaccented or with multiple accented meanings in legal prose)
     SINGLE_WORDS: Dict[str, str] = {
-        'dieu': 'Điều',
-        'khoan': 'khoản',
-        'diem': 'điểm',
-        'chuong': 'Chương',
-        'muc': 'mức',
-        'ngay': 'ngày',
-        'thang': 'tháng',
-        'nam': 'năm',
-        'so': 'số',
-        'cua': 'của',
-        'va': 'và',
-        'hoac': 'hoặc',
-        'trong': 'trong',
-        'theo': 'theo',
-        'tai': 'tại',
-        'cho': 'cho',
         'khong': 'không',
-        'voi': 'với',
-        'da': 'đã',
-        'dang': 'đang',
-        'se': 'sẽ',
         'duoc': 'được',
-        'bi': 'bị',
-        'co': 'có',
-        'la': 'là',
-        'de': 'để',
-        'do': 'do',
-        'tu': 'từ',
-        'den': 'đến',
-        'ra': 'ra',
-        'vao': 'vào',
-        'qua': 'qua',
-        'lai': 'lại',
-        'tren': 'trên',
-        'duoi': 'dưới',
-        'sau': 'sau',
-        'truoc': 'trước',
-        'giua': 'giữa',
-        'cac': 'các',
-        'nhung': 'những',
-        'moi': 'mỗi',
-        'mot': 'một',
-        'hai': 'hai',
-        'ba': 'ba',
-        'bon': 'bốn',
-        'dong': 'đồng',
         'nguoi': 'người',
         'viec': 'việc',
-        'lam': 'làm',
-        'quy': 'quy',
-        'dinh': 'định',
-        'chinh': 'chính',
-        'phu': 'phủ',
         'luat': 'luật',
-        'bo': 'bộ',
-        'phap': 'pháp',
-        'tien': 'tiền',
-        'luong': 'lương',
-        'thoi': 'thời',
-        'gio': 'giờ',
-        'nghi': 'nghỉ',
-        'ngoi': 'ngơi',
-        'bao': 'bảo',
-        'hiem': 'hiểm',
-        'xa': 'xã',
-        'hoi': 'hội',
-        'an': 'an',
-        'toan': 'toàn',
-        've': 'vệ',
-        'sinh': 'sinh',
-        'tranh': 'tranh',
-        'chap': 'chấp',
-        'cong': 'công',
-        'khien': 'khiển',
-        'trach': 'trách',
-        'sa': 'sa',
-        'thai': 'thải',
-        'cach': 'cách',
-        'chuc': 'chức',
-        'hop': 'hợp',
-        'thoa': 'thỏa',
-        'thuan': 'thuận',
-        'uoc': 'ước',
-        'tap': 'tập',
-        'the': 'thể',
-        'giao': 'giao',
-        'ket': 'kết',
-        'thuc': 'thực',
-        'hien': 'hiện',
-        'cham': 'chấm',
-        'dut': 'dứt',
-        'tam': 'tạm',
-        'hoan': 'hoãn',
-        'quyen': 'quyền',
-        'nghia': 'nghĩa',
-        'vu': 'vụ',
-        'tra': 'trả',
-        'cap': 'cấp',
-        'tro': 'trợ',
-        'nang': 'nâng',
-        'thu': 'thử',
-        'hoc': 'học',
-        'nghe': 'nghề',
-        'ky': 'ký',
-        'rut': 'rút',
-        'giay': 'giấy',
-        'phep': 'phép',
-        'han': 'hạn',
-        'quan': 'quan',
-        'to': 'tổ',
-        'ca': 'cá',
-        'nhan': 'nhân',
-        'doanh': 'doanh',
         'nghiep': 'nghiệp',
-        'phat': 'phạt',
-        'canh': 'cảnh',
-        'cao': 'cáo',
-        'buoc': 'buộc',
+        'hoac': 'hoặc',
+        'truoc': 'trước',
+        'phep': 'phép',
         'nop': 'nộp',
-        'khac': 'khác',
-        'hau': 'hậu',
-        'hanh': 'hành',
-        'bien': 'biện',
-        'ly': 'lý',
-        'xac': 'xác',
-        'thong': 'thông',
-        'tich': 'tịch',
-        'uy': 'ủy',
-        'ban': 'ban',
-        'thuong': 'thương',
-        'truong': 'trường',
-        'vung': 'vùng',
-        'dia': 'địa',
-        'tuc': 'tục',
-        'khieu': 'khiếu',
-        'nai': 'nại',
-        'kiem': 'kiểm',
-        'chuyen': 'chuyển',
-        'loai': 'loại',
-        'dien': 'điện',
-        'nen': 'nền',
-        'tang': 'tảng',
-        'bang': 'bằng',
-        'tuan': 'tuần',
-        'doi': 'đổi',
-        'san': 'sản',
-        'pham': 'phẩm',
-        'tong': 'tổng',
-        'lien': 'liên',
-        'doan': 'đoàn',
+        'uoc': 'ước',
+        'cua': 'của',
+        'va': 'và',
+        'voi': 'với',
+        'tu': 'từ',
+        'den': 'đến',
+        'vao': 'vào',
+        'tren': 'trên',
     }
 
     # Preservation tokens (MUST NOT be altered)
@@ -472,6 +363,18 @@ class LegalDiacriticRestorer:
         'econtract', 'econtracts', 'id', 'ubnd', 'hdld', 'bhxh', 'bhyt', 'bhtn', 
         'nd-cp', 'tt-bldtbxh', 'tt-bnv', 'vbhn-vpqh', 'qh14', 'qh15',
         'i', 'ii', 'iii', 'iv', 'v', 'vi', 'vii', 'viii', 'ix', 'x'
+    }
+
+    # Prepositions/conjunctions that straddle phrase boundaries and must not force-accent
+    # an adjacent ambiguous single syllable in a 2-gram (e.g. "doanh [thu của]" != "thù của").
+    BOUNDARY_FUNCTION_WORDS = {
+        'cua', 'cho', 'voi', 'tai', 'trong', 'tren', 'duoi', 've',
+        'la', 'va', 'hoac', 'de', 'khi', 'theo', 'tu', 'den', 'do', 'ra', 'vao', 'qua',
+    }
+    AMBIGUOUS_UNACCENTED_SYLLABLES = {
+        'thu', 'tra', 'ca', 'nam', 'thai', 'thang', 'ngay', 'cao', 'nghe', 'nai',
+        'tang', 'so', 'bao', 'xa', 'cong', 'canh', 'ly', 'uy', 'kiem', 'san',
+        'tam', 'hoan', 'vu', 'tro', 'to', 'nhan', 'khoan', 'muc',
     }
 
     def __init__(self, phrase_memory_path: Optional[str] = None):
@@ -552,6 +455,14 @@ class LegalDiacriticRestorer:
                 phrase_span = " ".join(words[i:i+n])
                 phrase_unacc = self.strip_accents(phrase_span).lower()
 
+                if n == 2:
+                    w0_u, w1_u = phrase_unacc.split(" ", 1)
+                    if (
+                        (w0_u in self.AMBIGUOUS_UNACCENTED_SYLLABLES and w1_u in self.BOUNDARY_FUNCTION_WORDS)
+                        or (w1_u in self.AMBIGUOUS_UNACCENTED_SYLLABLES and w0_u in self.BOUNDARY_FUNCTION_WORDS)
+                    ):
+                        continue
+
                 if phrase_unacc in self.phrase_memory:
                     canon_phrase = self.phrase_memory[phrase_unacc]
                     canon_words = canon_phrase.split()
@@ -575,19 +486,21 @@ class LegalDiacriticRestorer:
                 if not self.has_diacritics(w_curr):
                     w_unacc = self.strip_accents(w_curr).lower()
                     if w_unacc == 'dong':
-                        # Contextual check for dong (động vs đồng)
+                        # Contextual check for dong (động vs đồng); leave ambiguous standalone 'dong' untouched
                         prev_w = words[i-1].lower() if i > 0 else ""
                         prev_unacc = self.strip_accents(prev_w)
+                        canon_dong: Optional[str] = None
                         if prev_unacc in {'lao', 'hoat', 'van', 'hanh', 'tac', 'bat', 'chu', 'bien'}:
-                            canon = 'động'
-                        elif prev_unacc in {'hop', 'hoi', 'cong'}:
-                            canon = 'đồng'
-                        elif re.search(r'\d', prev_w):
-                            canon = 'đồng'
-                        else:
-                            canon = 'đồng'
-                        res_word = canon.upper() if w_curr.isupper() else (canon.capitalize() if w_curr[0].isupper() else canon)
-                        tokens[word_indices[i]] = res_word
+                            canon_dong = 'động'
+                        elif prev_unacc in {'hop', 'hoi', 'cong'} or re.search(r'\d', prev_w):
+                            canon_dong = 'đồng'
+                        if canon_dong is not None:
+                            res_word = (
+                                canon_dong.upper()
+                                if w_curr.isupper()
+                                else (canon_dong.capitalize() if w_curr[0].isupper() else canon_dong)
+                            )
+                            tokens[word_indices[i]] = res_word
                     elif w_unacc in self.SINGLE_WORDS:
                         canon = self.SINGLE_WORDS[w_unacc]
                         if w_curr.isupper():

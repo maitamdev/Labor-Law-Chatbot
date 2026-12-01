@@ -18,6 +18,23 @@ def test_format_file_size():
     assert format_file_size(2 * 1024 * 1024) == "2.0 MB"
 
 
+def test_retrying_an_attachment_preserves_the_question_and_original_answer(tmp_path):
+    manager = SessionManager(storage_path=tmp_path / "chat.json")
+    cid = manager.create_conversation()["id"]
+    manager.append_message(cid, "user", "Kiểm tra hợp đồng", attachment={"name": "hopdong.pdf"})
+    answer_id = manager.append_message(cid, "assistant", "Đã kiểm tra tệp đính kèm")
+    original = manager.get_conversation(cid)["messages"]
+    markup = render_messages(original, False)
+    assert f'data-reattach="{answer_id}"' in markup and 'data-event="regenerate"' not in markup
+    assert manager.pop_last_exchange(cid, expected_answer_id=answer_id) is None
+    assert manager.get_conversation(cid)["messages"] == original
+    manager.append_message(cid, "user", "Có bao nhiêu ngày nghỉ lễ?")
+    latest = manager.append_message(cid, "assistant", "Căn cứ Điều 112")
+    assert manager.pop_last_exchange(cid, expected_answer_id=answer_id) is None
+    assert manager.pop_last_exchange(cid, expected_answer_id=latest) == "Có bao nhiêu ngày nghỉ lễ?"
+    assert manager.get_conversation(cid)["messages"] == original
+
+
 def test_extract_plain_text_attachment():
     raw_text = "Hợp đồng thử việc 3 tháng, lương 80%."
     b64_content = base64.b64encode(raw_text.encode("utf-8")).decode("ascii")

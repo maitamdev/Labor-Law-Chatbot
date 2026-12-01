@@ -1,4 +1,5 @@
 .git
+.github
 .venv
 venv
 .vscode
@@ -10,11 +11,14 @@ __pycache__
 archive
 scratch
 output
-evaluation/results
+tmp
+tests
 # Large, gitignored runtime data is mounted as volumes instead of baked in.
-data/raw
-data/processed
+data
 storage
+reports
+*.ipynb
+package*.json
 models/*.bin
 models/*.gguf
 # Local credentials must never enter the build context or an image layer.
@@ -23,10 +27,11 @@ models/*.gguf
 !.env.example
 .streamlit/secrets.toml
 **/node_modules
-reports
 .ruff_cache
 .coverage
 htmlcov
 *.egg-info
 dist
 build
+*.zip
+*.log

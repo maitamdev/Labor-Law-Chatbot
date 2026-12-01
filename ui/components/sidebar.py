@@ -10,6 +10,7 @@ from typing import Callable, Optional
 import streamlit as st
 
 from ui.utils.branding import get_logo_base64
+from ui.utils.formatting import format_relative_date
 from ui.utils.session import SessionManager
 
 SEARCH_TOPICS = [
@@ -105,7 +106,7 @@ def render_sidebar(
             for conv in conversations[:10]:
                 cid = conv["id"]
                 ctitle = conv.get("title") or "Cuộc trò chuyện"
-                ctime = conv.get("display_time") or "Gần đây"
+                ctime = format_relative_date(conv.get("updated_at"), conv.get("display_time") or "Gần đây")
                 is_active = (cid == active_conv_id)
 
                 # Render active or inactive button

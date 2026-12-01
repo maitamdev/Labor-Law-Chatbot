@@ -45,13 +45,9 @@ def default_embedding_device() -> str:
     explicit = os.environ.get("VIETLABOR_EMBED_DEVICE") or os.environ.get("EMBEDDING_DEVICE")
     if explicit:
         return explicit.strip().lower()
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            return "cuda"
-    except Exception:
-        pass
+    # Reserve laptop GPU memory for answer generation. Loading BGE-M3 on the
+    # same GPU pushes Qwen layers onto CPU and makes every generated token slow.
+    # Dense lookup remains available on CPU; dedicated setups can opt into CUDA.
     return "cpu"
 
 def get_parent_clause_map(corpus_path: Optional[Union[str, Path]] = None) -> dict[tuple[str, str, str], str]:

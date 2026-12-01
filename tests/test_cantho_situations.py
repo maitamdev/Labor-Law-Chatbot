@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from config.settings import PROJECT_ROOT
 from rag.qa_anchor import QuestionLawAnchorIndex
 
 
+@pytest.mark.local_data
 def test_cantho_processed_json_exists_and_complete():
     json_file = PROJECT_ROOT / "data/processed/cantho_legal_situations.json"
     assert json_file.exists(), f"File {json_file} must exist."
@@ -27,6 +30,7 @@ def test_cantho_processed_json_exists_and_complete():
         assert "articles" in s
 
 
+@pytest.mark.local_data
 def test_cantho_chatml_dataset_valid():
     chatml_file = PROJECT_ROOT / "data/training/vietlabor_cantho_qa_chatml.jsonl"
     if not chatml_file.exists():
@@ -47,6 +51,7 @@ def test_cantho_chatml_dataset_valid():
         assert any(k in ans for k in ["Điều", "Bộ luật Lao động", "Luật", "Nghị định"])
 
 
+@pytest.mark.local_data
 def test_main_sft_dataset_contains_cantho_records():
     main_file = PROJECT_ROOT / "data/training/vietlabor_sft_1000_chatml.jsonl"
     assert main_file.exists()
@@ -58,6 +63,7 @@ def test_main_sft_dataset_contains_cantho_records():
         assert len(lines) >= 1118, f"Expected >= 1118 records after Can Tho integration, got {len(lines)}"
 
 
+@pytest.mark.local_data
 def test_qa_anchor_nominates_cantho_situations():
     anchor_idx = QuestionLawAnchorIndex()
 
@@ -68,6 +74,7 @@ def test_qa_anchor_nominates_cantho_situations():
         assert any(a["doc_id"] == "VBHN_18_2026" and a["article_number"] in ["14", "13", "15"] for a in m5["law_anchors"])
 
 
+@pytest.mark.local_data
 def test_cantho_situation_exact_match_locks_statutory_articles():
     index = QuestionLawAnchorIndex()
     json_file = PROJECT_ROOT / "data/processed/cantho_legal_situations.json"
@@ -85,6 +92,7 @@ def test_cantho_situation_exact_match_locks_statutory_articles():
     assert any(str((c.get("metadata") or {}).get("article_number")) == "5" for c in locked)
 
 
+@pytest.mark.local_data
 def test_cantho_official_grounding_returns_pbgdpl_answer(monkeypatch):
     from rag.cantho_official_grounding import try_cantho_official_grounding
     from rag.qa_anchor import QuestionLawAnchorIndex
@@ -105,6 +113,7 @@ def test_cantho_official_grounding_returns_pbgdpl_answer(monkeypatch):
     assert "Cần Thơ" in label or "Tình huống 1" in label
 
 
+@pytest.mark.local_data
 def test_work_agreement_disguised_as_non_hdl_grounding():
     from rag.service_contract_vs_labor_contract import (
         SERVICE_CONTRACT_EVIDENCE_IDS,

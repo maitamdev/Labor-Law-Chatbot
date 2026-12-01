@@ -1,4 +1,6 @@
 """The employer's temporary workplace closure must not map to termination law."""
+import pytest
+
 from rag.chain import VietLaborRAGChain
 from rag.query_router import QueryRouter
 from rag.workplace_lockout import (
@@ -24,6 +26,7 @@ def test_lockout_scope_does_not_capture_generic_business_closure_or_other_issues
     assert QueryRouter().route(QUESTION).domain == "COLLECTIVE_LABOR"
 
 
+@pytest.mark.local_data
 def test_current_decree_closure_notice_is_in_the_canonical_corpus():
     chain = VietLaborRAGChain()
     chunks = chain.qa_anchor_index.lookup_chunk_ids(LOCKOUT_EVIDENCE_IDS)
@@ -37,6 +40,7 @@ def test_current_decree_closure_notice_is_in_the_canonical_corpus():
     assert grounded_workplace_lockout_answer(QUESTION, LOCKOUT_EVIDENCE_IDS[:-1]) is None
 
 
+@pytest.mark.local_data
 def test_user_question_gets_complete_grounded_answer_without_ollama():
     result = VietLaborRAGChain().run(QUESTION, update_memory=False)
 

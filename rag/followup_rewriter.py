@@ -38,13 +38,29 @@ FOLLOWUP_JSON_SCHEMA = {
 # Folded (accent-free) markers that signal the turn depends on earlier context.
 _LEADING_MARKERS = (
     "con ", "the con", "vay con", "vay thi", "vay ", "neu vay", "nhung ", "the ",
-    "the thi", "the neu", "con neu", "con truong hop", "ngoai ra",
+    "the thi", "the neu", "con neu", "con truong hop", "ngoai ra", "cung ",
 )
 _INLINE_MARKERS = (
     "thi sao", "truong hop do", "truong hop nay", "truong hop tren", "nhu vay",
     "nhu tren", "cai do", "cai nay", "khi do", "luc do", "vua roi", "o tren",
     "dieu do", "dieu nay", "van de do", "van de nay", "muc do", "khoan do",
     "khoan tien do", "so tien do", "hop dong do", "ben do", "cong ty do",
+    "tinh sao", "tinh nhu the nao", "gio do", "muc luong do",
+)
+_TOPIC_SWITCH_PREFIXES = (
+    "cau hoi khac", "hoi cau khac", "sang cau hoi khac",
+    "chuyen sang cau hoi", "chuyen chu de", "van de khac",
+    "hoi van de khac", "mot cau hoi khac",
+)
+_FACT_SUPPLYING_RE = re.compile(
+    r"\bhop\s+dong\s+(?:xac\s+dinh\s+thoi\s+han\s+|co\s+thoi\s+han\s+)?\d+\s*(?:thang|nam|ngay)\b"
+    r"|\bvung\s+(?:iv|iii|ii|i|1|2|3|4)(?!\w)"
+    r"|\blam\s+(?:them\s+)?ban\s+dem\b"
+    r"|\bban\s+ngay\s+(?:hom\s+do\s+|truoc\s+do\s+)?(?:toi\s+|em\s+|minh\s+)?(?:khong|chua|co|da)\s+lam\s+them\b"
+)
+_STANDALONE_QUESTION_RE = re.compile(
+    r"\b(?:theo\s+bo\s+luat|theo\s+luat|theo\s+quy\s+dinh|la\s+gi|muc\s+luong\s+toi\s+thieu|"
+    r"phai\s+bao\s+truoc\s+bao\s+nhieu|duoc\s+nghi\s+may\s+ngay|quy\s+dinh\s+nhu\s+the\s+nao)\b"
 )
 
 MAX_SHORT_FOLLOWUP_WORDS = 8
@@ -74,24 +90,59 @@ class FollowupRewrite:
     latency_ms: float
 
 
-def looks_like_followup(query: str, has_history: bool) -> bool:
+def looks_like_followup(
+    query: str,
+    has_history: bool,
+    pending_clarification: bool = False,
+) -> bool:
     """Cheap heuristic deciding whether an LLM rewrite is worth the latency."""
     if not has_history:
         return False
     folded = fold_vietnamese(query).strip()
     if not folded:
         return False
+    if any(folded.startswith(prefix) for prefix in _TOPIC_SWITCH_PREFIXES):
+        return False
+    from rag.conversational import detect_smalltalk
+    if detect_smalltalk(query, has_history=has_history) is not None:
+        return False
     from rag.query_router import is_out_of_scope_query
     if is_out_of_scope_query(query, has_history=has_history):
         return False
+    if pending_clarification:
+        return True
     words = folded.split()
     if len(words) > MAX_STANDALONE_WORDS:
         return False  # long, detailed turns are already self-contained
-    if len(words) <= MAX_SHORT_FOLLOWUP_WORDS:
-        return True
     if any(folded.startswith(marker) for marker in _LEADING_MARKERS):
+        if not folded.startswith(("cung cap ", "cung ung ")):
+            return True
+    # In a complete factual question, "như vậy có đúng luật không?" can
+    # refer to the facts immediately before it within the same message.
+    markers_text = re.sub(
+        r"^((?:cong ty|doanh nghiep|nguoi lao dong|toi|em|minh)\b.{10,})\bnhu vay "
+        r"(?=(?:la |co )?(?:dung|sai|hop phap|trai luat))", r"\1", folded,
+    )
+    if any(marker in markers_text for marker in _INLINE_MARKERS):
         return True
-    return any(marker in folded for marker in _INLINE_MARKERS)
+    if "cũng " in f" {query.lower()} " or re.search(
+        r"\bcung\s+(?:\d+|muc\b|gio\b|hop\s+dong\b|truong\s+hop\b|vung\b|loai\b|nhu\b|vay\b|the\b)",
+        folded,
+    ):
+        return True
+    if (
+        len(words) <= 28
+        and _FACT_SUPPLYING_RE.search(folded)
+        and not _STANDALONE_QUESTION_RE.search(folded)
+        and "?" not in query
+    ):
+        return True
+    from rag.statutory_lookup import lookup_topic
+    if lookup_topic(query) is not None:
+        return False
+    if re.search(r"\b(?:quy dinh|dieu kien|cach tinh|thu tuc|doi tuong)\b", folded):
+        return False
+    return len(words) <= MAX_SHORT_FOLLOWUP_WORDS
 
 
 def _numbers(text: str) -> set[str]:
@@ -165,11 +216,20 @@ class FollowupRewriter:
                 lines.append(f"Trợ lý: {answer}")
         return "\n".join(lines)
 
-    def rewrite(self, query: str, history: Sequence[Any]) -> Optional[FollowupRewrite]:
+    def rewrite(
+        self,
+        query: str,
+        history: Sequence[Any],
+        pending_clarification: bool = False,
+    ) -> Optional[FollowupRewrite]:
         """Returns a validated standalone question, or None to use the fallback."""
         if not self.enabled or self.llm_manager is None:
             return None
-        if not looks_like_followup(query, has_history=bool(history)):
+        if not looks_like_followup(
+            query,
+            has_history=bool(history),
+            pending_clarification=pending_clarification,
+        ):
             return None
 
         history_text = self._format_history(history)

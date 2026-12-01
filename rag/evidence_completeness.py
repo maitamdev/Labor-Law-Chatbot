@@ -43,7 +43,7 @@ class EvidenceCompletenessResult:
             if item.missing_roles:
                 line += " Còn thiếu nhóm căn cứ: " + ", ".join(item.missing_roles) + "."
             if not item.can_conclude:
-                line += " CẤM đưa ra kết luận khẳng định; phải ghi rõ chưa đủ căn cứ."
+                line += " Chỉ nêu phần được chứng minh cho ý này và chỉ rõ dữ kiện hoặc điều khoản cần đối chiếu tiếp."
             lines.append(line)
         return "\n".join(lines)
 
@@ -138,7 +138,8 @@ class EvidenceCompletenessGate:
                 status = "FAIL"
                 reasons.append("Chỉ có căn cứ xử phạt, thiếu quy phạm nội dung để xác định quyền/nghĩa vụ.")
             elif missing_roles:
-                if has_substantive and current_count > 0:
+                critical_missing = set(missing_roles) & {"MATERNITY_ELIGIBILITY", "MATERNITY_RATE", "MATERNITY_PROCEDURE"}
+                if has_substantive and current_count > 0 and not critical_missing:
                     status = "PARTIAL"
                     can_conclude = True
                     reasons.append(f"Đã có quy phạm nội dung cơ bản nhưng còn thiếu vai trò: {', '.join(missing_roles)}.")

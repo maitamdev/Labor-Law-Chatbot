@@ -23,6 +23,7 @@ from pyvi import ViTokenizer
 
 from config.settings import BM25_INDEX_DIR, PRODUCTION_CORPUS_PATH
 from rag.embeddings import format_retrieval_text
+from rag.evidence_mapper import statutory_sort_key
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,8 @@ class BM25Retriever:
 
         self.retriever: Optional[bm25s.BM25] = None
         self.chunks_data: List[dict[str, Any]] = []
+        self._title_scopes: dict[str, set[str]] | None = None
+        self._benefit_headings = None
         self._index_lock = threading.RLock()
 
     def compute_fingerprint(self) -> str:
@@ -184,6 +187,7 @@ class BM25Retriever:
             tokens = tokenize_legal_vietnamese(retrieval_text, mode=self.tokenizer_mode)
             tokenized_corpus.append(tokens)
             simplified_chunks.append({
+                **c,
                 "chunk_id": c["chunk_id"],
                 "doc_id": c.get("doc_id", ""),
                 "doc_title": c.get("doc_title", ""),
@@ -223,6 +227,8 @@ class BM25Retriever:
 
         self.retriever = retriever
         self.chunks_data = simplified_chunks
+        self._title_scopes = None
+        self._benefit_headings = None
         self._id_index = None
         logger.info(f"BM25 index successfully built for {total_chunks} chunks.")
         return meta
@@ -244,6 +250,17 @@ class BM25Retriever:
         self.retriever = bm25s.BM25.load(str(self.persist_dir), load_corpus=False)
         with open(self.chunks_file, "r", encoding="utf-8") as f:
             self.chunks_data = json.load(f)
+            self._title_scopes = None
+            self._benefit_headings = None
+        # Older indexes share the same postings, but omit chapter, section and
+        # provision dates. Restore metadata from the fingerprint-matched corpus.
+        if self.chunks_data and "source_role" not in self.chunks_data[0]:
+            from rag.context_builder import ContextBuilder
+            canonical = ContextBuilder(corpus_path=str(self.corpus_path.resolve()))
+            for row in self.chunks_data:
+                original = canonical._get_chunk_by_id(row["chunk_id"])
+                if original:
+                    row.update(original, retrieval_text=row["retrieval_text"])
         self._id_index = None
         logger.info(f"BM25 index loaded ({len(self.chunks_data)} chunks).")
 
@@ -290,6 +307,8 @@ class BM25Retriever:
             "content": chunk_info["content"],
             "retrieval_text": chunk_info["retrieval_text"],
             "metadata": {
+                **{key: value for key, value in chunk_info.items()
+                   if key not in {"content", "retrieval_text", "chunk_id"}},
                 "doc_id": chunk_info["doc_id"],
                 "doc_title": chunk_info["doc_title"],
                 "document_no": chunk_info["document_no"],
@@ -302,6 +321,37 @@ class BM25Retriever:
                 "official_source": chunk_info["official_source"],
             },
         }
+
+    def scope_for_title(self, title_key: str, named_doc: str) -> str | None:
+        from rag.statutory_reference import index_article_titles, unique_title_scope
+        with self._index_lock:
+            if self.retriever is None or not self.chunks_data:
+                self.load_index()
+            if self._title_scopes is None:
+                self._title_scopes = index_article_titles(self.chunks_data)
+            return unique_title_scope(self._title_scopes, title_key, named_doc)
+
+    def benefit_candidates(self, request, top_k: int = 6) -> list[dict[str, Any]]:
+        from rag.benefit_evidence import index_benefit_headings
+        with self._index_lock:
+            if self.retriever is None or not self.chunks_data:
+                self.load_index()
+            if self._benefit_headings is None:
+                self._benefit_headings = index_benefit_headings(self.chunks_data)
+            rows = request.heading_candidates(self._benefit_headings.get(request.benefit, ()), top_k)
+            return [dict(self._format_chunk(row, 0.0), retrieval_source="benefit_title") for row in rows]
+
+    def provision_chunks(self, scope: str, top_k: int) -> list[dict[str, Any]]:
+        """Return exactly this point, clause or article and its stored descendants, in legal order."""
+        with self._index_lock:
+            if self.retriever is None or not self.chunks_data:
+                self.load_index()
+            descendants = [row for row in self.chunks_data if row["chunk_id"] == scope
+                           or row["chunk_id"].startswith(scope + "-")]
+            descendants.sort(key=lambda row: (statutory_sort_key(row.get("clause_number")),
+                                               str(row.get("point") or "").replace("đ", "d~")))
+            return [dict(self._format_chunk(row, 1.0), retrieval_source="exact_reference")
+                    for row in descendants[:top_k]]
 
     def get_chunk(self, chunk_id: str, score: float = 0.0) -> Optional[dict[str, Any]]:
         with self._index_lock:

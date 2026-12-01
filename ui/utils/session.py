@@ -16,7 +16,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from config.settings import CHAT_HISTORY_PATH
+from config.settings import CHAT_HISTORY_PATH, VIETNAM_TIME
+from rag.query_processor import asks_termination_entitlements
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,9 @@ def generate_title_from_query(query: str) -> str:
     """Generates a clean, concise 2-5 word title from the user's initial question."""
     q = query.strip()
     q_lower = q.lower()
+
+    if asks_termination_entitlements(q):
+        return "Quyền lợi khi nghỉ việc"
 
     if any(k in q_lower for k in ["nguyên tắc giao kết", "nguyên tắc nền tảng khi giao kết", "giao kết hđlđ dựa trên"]):
         return "Nguyên tắc giao kết HĐLĐ"
@@ -55,7 +59,8 @@ def generate_title_from_query(query: str) -> str:
             return "Nghỉ việc HĐ dưới 12 tháng"
         if "không xác định" in q_lower:
             return "Nghỉ việc HĐ vô thời hạn"
-        return "Thời hạn báo trước khi nghỉ việc"
+        if "báo trước" in q_lower:
+            return "Thời hạn báo trước khi nghỉ việc"
 
     if any(k in q_lower for k in ["thỏa thuận công việc", "thoả thuận công việc", "không phải hợp đồng lao động"]):
         return "Xác định quan hệ lao động"
@@ -157,8 +162,8 @@ class SessionManager:
         """Creates and stores a fresh conversation."""
         with getattr(self, "_lock", _HISTORY_LOCK):
             convs = self.load_conversations()
-            now = datetime.datetime.now()
-            conv_id = str(uuid.uuid4())[:8]
+            now = datetime.datetime.now(VIETNAM_TIME)
+            conv_id = uuid.uuid4().hex
 
             new_conv = {
                 "id": conv_id,
@@ -184,7 +189,7 @@ class SessionManager:
                 imported = copy.deepcopy(conversation)
                 previous_id = str(imported["id"])
                 while imported["id"] in known_ids:
-                    imported["id"] = uuid.uuid4().hex[:8]
+                    imported["id"] = uuid.uuid4().hex
                 known_ids.add(imported["id"])
                 id_map[previous_id] = imported["id"]
                 saved.append(imported)
@@ -226,7 +231,7 @@ class SessionManager:
             for c in convs:
                 if c["id"] == conv_id:
                     c["title"] = new_title
-                    c["updated_at"] = datetime.datetime.now().isoformat()
+                    c["updated_at"] = datetime.datetime.now(VIETNAM_TIME).isoformat()
                     break
             self.save_conversations(convs)
 
@@ -244,22 +249,27 @@ class SessionManager:
         content: str,
         structured_data: Optional[Dict[str, Any]] = None,
         attachment: Optional[Dict[str, Any]] = None,
+        *,
+        message_id: str | None = None,
     ) -> str:
-        """Appends a user or assistant message to a conversation."""
+        """Append a message once when a caller supplies a stable message ID."""
         if role not in {"user", "assistant"}:
             raise ValueError("role must be 'user' or 'assistant'")
         with getattr(self, "_lock", _HISTORY_LOCK):
             convs = self.load_conversations()
-            now = datetime.datetime.now()
+            now = datetime.datetime.now(VIETNAM_TIME)
             timestamp_str = now.strftime("%H:%M")
 
             for c in convs:
                 if c["id"] == conv_id:
-                    if role == "user" and (c["title"] == "Cuộc trò chuyện mới" or not c["messages"]):
+                    messages = c.setdefault("messages", [])
+                    if message_id and any(m.get("id") == message_id for m in messages):
+                        return message_id
+                    if role == "user" and (not c.get("title") or c["title"] == "Cuộc trò chuyện mới" or not messages):
                         c["title"] = generate_title_from_query(content)
 
                     msg = {
-                        "id": str(uuid.uuid4())[:8],
+                        "id": message_id or uuid.uuid4().hex,
                         "role": role,
                         "content": content,
                         "timestamp": timestamp_str,
@@ -268,7 +278,7 @@ class SessionManager:
                     }
                     if attachment:
                         msg["attachment"] = attachment
-                    c["messages"].append(msg)
+                    messages.append(msg)
                     c["updated_at"] = now.isoformat()
                     c["display_time"] = "Hôm nay " + timestamp_str
                     break
@@ -279,7 +289,7 @@ class SessionManager:
             self.save_conversations(convs)
             return msg["id"]
 
-    def pop_last_exchange(self, conv_id: str) -> Optional[str]:
+    def pop_last_exchange(self, conv_id: str, *, expected_answer_id: str | None = None) -> Optional[str]:
         """Removes the trailing assistant answer and the user question before it.
 
         Used by "Tạo lại câu trả lời": the returned question is resubmitted, so it
@@ -294,9 +304,11 @@ class SessionManager:
                 msgs = c.get("messages", [])
                 if len(msgs) < 2 or msgs[-1].get("role") != "assistant" or msgs[-2].get("role") != "user":
                     return None
+                if msgs[-2].get("attachment") or (expected_answer_id is not None and msgs[-1].get("id") != expected_answer_id):
+                    return None
                 question = str(msgs[-2].get("content", ""))
                 del msgs[-2:]
-                c["updated_at"] = datetime.datetime.now().isoformat()
+                c["updated_at"] = datetime.datetime.now(VIETNAM_TIME).isoformat()
                 self.save_conversations(convs)
                 return question
             return None
@@ -319,9 +331,10 @@ class SessionManager:
 
 
 class InMemorySessionManager(SessionManager):
-    """Anonymous chat history belongs only to one browser session, never a file."""
+    """Private chat history held in a single Streamlit session."""
 
-    def __init__(self):
+    def __init__(self, owner_id: str | None = None):
+        self.owner_id = owner_id
         self._conversations: List[Dict[str, Any]] = []
 
     def load_conversations(self) -> List[Dict[str, Any]]:

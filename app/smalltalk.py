@@ -51,10 +51,12 @@ def answer_smalltalk(question: str, has_history: bool = False) -> Optional[Dict[
     }
 
 
-def answer_out_of_scope_fast(question: str, has_history: bool = False) -> Optional[Dict[str, Any]]:
+def answer_out_of_scope_fast(question: str, has_history: bool = False, *, awaiting_details: bool = False) -> Optional[Dict[str, Any]]:
     """Return an instant 0ms refusal for off-topic or non-labor queries without touching retrieval or LLM."""
     norm_q = unicodedata.normalize("NFC", question or "").strip()
-    if not norm_q or not is_out_of_scope_query(norm_q, has_history=has_history):
+    # This path has no case facts. A short reply to a pending question must
+    # reach the service, which can check it in context and still reject a topic switch.
+    if awaiting_details or not norm_q or not is_out_of_scope_query(norm_q, has_history=has_history):
         return None
     return {
         "answer": _FAST_OOS_MESSAGE,

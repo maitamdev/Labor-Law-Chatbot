@@ -1,0 +1,58 @@
+[
+  {
+    "id": "long_term_sick_after_annual_days",
+    "question": "Năm 2026 tôi là nhân viên công ty, đóng BHXH bắt buộc 9 năm và làm việc trong điều kiện bình thường. Tôi đã nghỉ hưởng ốm đau đủ 30 ngày làm việc, nhưng vẫn phải nghỉ điều trị một bệnh thuộc danh mục bệnh cần chữa trị dài ngày do Bộ Y tế ban hành. Công ty nói đã chạm trần 30 ngày nên năm nay chắc chắn không được hưởng tiếp. Kết luận đó có đúng không?",
+    "sources": [
+      "VBHN_58_2025#d43-k2"
+    ],
+    "checks": [
+      "huong tiep",
+      "khong"
+    ]
+  },
+  {
+    "id": "early_return_no_convalescence",
+    "question": "Tôi sinh một con, đã đủ điều kiện hưởng thai sản và tự nguyện đi làm lại sau 4 tháng, trước khi hết thời gian nghỉ thai sản. Sau đó sức khỏe chưa phục hồi, tôi muốn nhận thêm chế độ dưỡng sức sau thai sản. Có phải cứ chưa phục hồi sức khỏe thì vẫn được hưởng chế độ dưỡng sức này không?",
+    "sources": [
+      "VBHN_58_2025#d60-k4"
+    ],
+    "checks": [
+      "khong",
+      "truoc khi|truoc thoi"
+    ]
+  },
+  {
+    "id": "short_parttime_contract_insurance",
+    "question": "Tôi là công dân Việt Nam, chưa hưởng lương hưu, ký duy nhất một hợp đồng lao động xác định thời hạn 20 ngày để bán hàng bán thời gian. Lương tháng đạt trên mức tham chiếu, nhưng hợp đồng không đủ một tháng. Chỉ riêng việc bán thời gian và đủ mức lương có làm hợp đồng 20 ngày này thuộc diện đóng BHXH bắt buộc theo nhóm hợp đồng lao động không?",
+    "sources": [
+      "VBHN_58_2025#d2-k1-a",
+      "VBHN_58_2025#d2-k1-l"
+    ],
+    "checks": [
+      "01 thang|1 thang|mot thang",
+      "khong"
+    ]
+  },
+  {
+    "id": "parents_child_sick_separate_quota",
+    "question": "Con tôi 4 tuổi bị ốm, cả cha và mẹ đều đang tham gia BHXH bắt buộc và phải nghỉ chăm con. Giới hạn 15 ngày làm việc trong năm cho con ở tuổi này là tổng chung của cả hai người, hay thời gian hưởng của mỗi người được tính riêng?",
+    "sources": [
+      "VBHN_58_2025#d44-k2",
+      "VBHN_58_2025#d44-k1"
+    ],
+    "checks": [
+      "moi nguoi|tung nguoi|moi cha|moi ben",
+      "15"
+    ]
+  },
+  {
+    "id": "male_fifteen_year_rate",
+    "question": "Tôi là lao động nam, nghỉ hưu trong năm 2026 đúng tuổi theo quy định và có đúng 15 năm đóng BHXH, đã đủ điều kiện hưởng lương hưu. Có người bảo cả nam lẫn nữ đóng 15 năm đều được 45% mức bình quân lương. Với trường hợp nam của tôi, tỷ lệ đúng là bao nhiêu?",
+    "sources": [
+      "VBHN_58_2025#d66-k1-b"
+    ],
+    "checks": [
+      "40\\s*%"
+    ]
+  }
+]

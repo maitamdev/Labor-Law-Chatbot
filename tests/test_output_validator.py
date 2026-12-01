@@ -9,6 +9,8 @@ Tests:
 """
 from __future__ import annotations
 
+import pytest
+
 from rag.output_validator import LegalAnswer, LegalFinding, OutputValidator
 
 
@@ -97,10 +99,30 @@ def test_synthesize_answer_from_findings():
         LegalFinding(issue="Vấn đề 2: Kéo dài thử việc", finding="Kéo dài thêm 15 ngày là trái luật."),
     ]
     synth = OutputValidator.synthesize_answer_from_findings(findings)
-    assert "### Vấn đề 1: Lương thử việc" in synth
+    assert "### 1. Lương thử việc" in synth
     assert "Công ty trả 70% là vi phạm." in synth
-    assert "### Vấn đề 2: Kéo dài thử việc" in synth
+    assert "### 2. Kéo dài thử việc" in synth
     assert "Kéo dài thêm 15 ngày là trái luật." in synth
+
+
+@pytest.mark.local_data
+def test_single_finding_adds_a_citation_without_repeating_the_sentence():
+    from rag.context_builder import ContextBuilder
+
+    builder = ContextBuilder()
+    cid = "VBHN_18_2026#d115-k1-b"
+    context = builder.build_context([builder._get_chunk_by_id(cid)], expand_siblings=False, enforce_statutory_bridge=False)
+    sentence = "Con bạn kết hôn, bạn được nghỉ 01 ngày và hưởng nguyên lương"
+    for suffix in ("", " Bạn cần thông báo cho công ty."):
+        finding = LegalFinding(issue="Nghỉ việc riêng", finding=sentence + " [E1]." + suffix,
+                               evidence_ids=["E1"])
+        parsed = LegalAnswer(answer=sentence + ".", evidence_ids=["E1"], findings=[finding])
+        response = OutputValidator().validate_and_format(parsed, {cid}, context.chunk_metadata_registry, context.evidence_mapper)
+        assert cid in response.cited_chunk_ids
+        if suffix:
+            assert suffix.strip() in response.final_answer
+        else:
+            assert response.final_answer.count(sentence) == 1
 
 
 def test_parse_llm_json_unescaped_quotes_and_repair():

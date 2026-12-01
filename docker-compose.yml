@@ -1,15 +1,16 @@
 # VietLabor AI - one-command local stack: app + Ollama (Qwen 2.5) + Neo4j.
 #
-#   docker compose up -d                      # start everything
+#   docker compose up -d                      # start everything (CPU default)
+#   OLLAMA_BASE_URL=http://ollama-gpu:11434 docker compose --profile gpu up -d ollama-gpu neo4j app
 #   docker compose run --rm app python scripts/build_graph_index.py   # once, load the graph
 #   open http://127.0.0.1:8501
 #
 # Prerequisites on the host (all gitignored, mounted read-only/read-write):
 #   data/processed/legal_documents_v3.jsonl   corpus
 #   storage/bm25_v3, storage/chroma_v3        indexes (python scripts/build_index_v3.py)
-#   HF_CACHE_DIR                               Hugging Face cache containing the
-#                                              embedding model (the app runs with
-#                                              HF_HUB_OFFLINE=1 and never downloads).
+#   HF_CACHE_DIR                              Hugging Face cache containing the
+#                                             embedding model (the app runs with
+#                                             HF_HUB_OFFLINE=1 and never downloads).
 #
 # Every port is bound to 127.0.0.1 so nothing is exposed to the LAN by default.
 
@@ -19,6 +20,9 @@ services:
   app:
     build: .
     image: vietlabor-app:latest
+    env_file:
+      - path: .env
+        required: false
     depends_on:
       ollama:
         condition: service_healthy
@@ -29,19 +33,31 @@ services:
     ports:
       - "127.0.0.1:8501:8501"
     environment:
-      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b-instruct-q4_0}
-      NEO4J_ENABLED: "true"
-      NEO4J_URI: bolt://neo4j:7687
-      NEO4J_USER: neo4j
-      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-password123}
+      NEO4J_ENABLED: ${NEO4J_ENABLED:-true}
+      NEO4J_URI: ${NEO4J_URI:-bolt://neo4j:7687}
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in the environment}
+      NEO4J_DATABASE: ${NEO4J_DATABASE:-neo4j}
       HF_HOME: /hf-cache
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:-}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
+      SUPABASE_SECRET_KEY: ${SUPABASE_SECRET_KEY:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:-http://127.0.0.1:8501}
+      VIETLABOR_UI_WORKERS: ${VIETLABOR_UI_WORKERS:-4}
     volumes:
       - ./data:/app/data:ro
       - ./storage:/app/storage            # indexes + chat history + feedback
+      - account-sessions:/home/vietlabor/.local/state/VietLaborAI
       - ${HF_CACHE_DIR:-~/.cache/huggingface}:/hf-cache:ro
     restart: unless-stopped
 
+  # Default CPU Ollama service (works on any host without nvidia-container-toolkit).
   ollama:
     image: ollama/ollama:latest
     ports:
@@ -54,7 +70,21 @@ services:
       timeout: 5s
       retries: 12
     restart: unless-stopped
-    # NVIDIA GPU (requires nvidia-container-toolkit). Remove this block to run on CPU.
+
+  # Optional NVIDIA GPU Ollama service (activate with --profile gpu).
+  ollama-gpu:
+    image: ollama/ollama:latest
+    profiles: ["gpu"]
+    ports:
+      - "127.0.0.1:${OLLAMA_GPU_PORT:-11435}:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
     deploy:
       resources:
         reservations:
@@ -80,7 +110,7 @@ services:
       - "127.0.0.1:7474:7474"
       - "127.0.0.1:7687:7687"
     environment:
-      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-password123}
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in the environment}
     volumes:
       - neo4j-data:/data
     healthcheck:
@@ -91,5 +121,6 @@ services:
     restart: unless-stopped
 
 volumes:
+  account-sessions:
   ollama-models:
   neo4j-data:

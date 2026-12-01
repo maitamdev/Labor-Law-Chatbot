@@ -2,6 +2,31 @@
 from ui.components.approved_layout import layout_markup, render_citations, render_messages
 
 
+def test_numbered_heading_stays_in_one_paragraph_in_history_and_stream():
+    content = '**1. Giữ giấy tờ**\n\n**2.\n\nMức xử phạt:**\n\nNội dung.'
+    rendered = render_messages([{'role': 'assistant', 'content': content}], True, streaming_draft=content)
+    assert rendered.count('<strong>2. Mức xử phạt:</strong>') == 2
+    assert rendered.count('<strong>1. Giữ giấy tờ</strong>') == 2
+
+
+def test_history_recomputes_the_date_label_for_old_chats_and_utc_timestamps():
+    from datetime import datetime, timedelta, timezone
+
+    from config.settings import VIETNAM_TIME
+    from ui.utils.session import InMemorySessionManager
+
+    now = datetime.now(VIETNAM_TIME)
+    yesterday = (now - timedelta(days=1)).replace(hour=1, minute=25)
+    conversations = [
+        {"id": "old", "title": "Lịch sử", "updated_at": "2020-05-01T18:25:00Z", "display_time": "Hôm nay 18:25"},
+        {"id": "recent", "title": "Hôm trước", "updated_at": yesterday.astimezone(timezone.utc).isoformat()},
+        {"id": "legacy", "title": "Phiên cũ", "display_time": "Gần đây"},
+    ]
+    markup = layout_markup("home", [], conversations, False, "old")
+    assert "02/05 01:25" in markup and "Hôm qua 01:25" in markup and "Hôm nay 18:25" not in markup
+    assert datetime.fromisoformat(InMemorySessionManager().create_conversation()["created_at"]).tzinfo == VIETNAM_TIME
+
+
 def test_message_markup_and_history_titles_cannot_inject_html():
     messages = [
         {'id': 'user', 'role': 'user', 'content': '<img src=x onerror=alert(1)>'},
@@ -32,6 +57,34 @@ def test_citations_keep_official_url_restrictions_and_deduplication():
     assert 'https://congbao.chinhphu.vn/document' in rendered
     assert 'rel="noopener noreferrer"' in rendered
     assert render_citations({'citations': citations, 'needs_clarification': True}) == ''
+    conditional = render_citations({'citations': citations, 'needs_clarification': True,
+                                    'evidence_coverage': {'complete_provisions': True}})
+    assert 'Căn cứ pháp lý' in conditional and 'https://congbao.chinhphu.vn/document' in conditional
+
+
+def test_clarifying_one_issue_keeps_only_the_other_issues_verified_excerpt():
+    valid = {"chunk_id": "LAW#d110", "article": "110", "excerpt": "Nghỉ chuyển ca"}
+    missing = {"chunk_id": "LAW#d113", "article": "113", "excerpt": "Unsupported"}
+    rendered = render_citations({
+        "citations": [valid, missing], "needs_clarification": True, "unresolved_issue_ids": ["issue_1"],
+        "findings": [
+            {"issue_id": "issue_1", "grounding_status": "insufficient", "citations": [valid, missing]},
+            {"issue_id": "issue_2", "grounding_status": "grounded", "citations": [valid]},
+        ],
+    })
+    assert "Nghỉ chuyển ca" in rendered and "Căn cứ cho ý 2" in rendered
+    assert "Unsupported" not in rendered and "Căn cứ cho ý 1" not in rendered
+
+
+def test_conditional_answer_only_reveals_sources_actually_verified_for_that_issue():
+    law = {"chunk_id": "LAW#d1", "article": "1", "excerpt": "Verified provision"}
+    guessed = {"chunk_id": "LAW#d2", "article": "2", "excerpt": "Unverified provision"}
+    rendered = render_citations({
+        "citations": [law, guessed], "needs_clarification": True, "unresolved_issue_ids": ["issue_1"],
+        "evidence_coverage": {"verified_sources_by_issue": {"issue_1": [law["chunk_id"]]}},
+        "findings": [{"issue_id": "issue_1", "grounding_status": "partial", "citations": [law, guessed]}],
+    })
+    assert "Verified provision" in rendered and "Unverified provision" not in rendered
 
 
 def test_citations_group_same_document_without_losing_provisions():
@@ -125,7 +178,7 @@ def test_header_opens_real_email_login_and_upload_excludes_legacy_doc():
     assert 'accept=".txt,.pdf,.docx"' in markup
 
 
-def test_progressive_typing_attribute_on_new_assistant_message():
+def test_completed_answers_do_not_wait_for_artificial_typing():
     messages = [
         {'id': 'q', 'role': 'user', 'content': 'Thử việc tối đa bao lâu?'},
         {'id': 'a1', 'role': 'assistant', 'content': 'Tối đa 60 ngày.', 'structured_data': {}},
@@ -135,9 +188,11 @@ def test_progressive_typing_attribute_on_new_assistant_message():
     assert 'data-typing="true"' not in static_rendered
     assert 'is-typing' not in static_rendered
 
-    # With typing_id: activates typewriter streaming reveal
+    # A newly completed answer must be available immediately, including actions.
     typing_rendered = render_messages(messages, False, typing_id='a1')
-    assert 'data-typing="true"' in typing_rendered
-    assert 'is-typing' in typing_rendered
+    assert 'data-typing="true"' not in typing_rendered
+    assert 'is-typing' not in typing_rendered
+    assert 'Tối đa 60 ngày.' in typing_rendered
+    assert 'data-event="regenerate"' in typing_rendered
     assert 'data-msg-id="a1"' in typing_rendered
 

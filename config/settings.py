@@ -6,10 +6,12 @@ No API keys or external credentials are stored here.
 """
 
 import os
+from datetime import timedelta, timezone
 from pathlib import Path
 
 # Project root directory
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+VIETNAM_TIME = timezone(timedelta(hours=7))
 
 
 def _project_path(name: str, default: Path) -> Path:
@@ -82,7 +84,7 @@ FEEDBACK_LOG_PATH = _project_path("VIETLABOR_FEEDBACK_PATH", STORAGE_DIR / "feed
 # Neo4j Graph Database Configuration (Hybrid GraphRAG)
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://127.0.0.1:7687")
 NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password123")
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "")
 NEO4J_DATABASE = os.getenv("NEO4J_DATABASE", "neo4j")
 NEO4J_ENABLED = os.getenv("NEO4J_ENABLED", "false").lower() in ("true", "1", "yes")
 

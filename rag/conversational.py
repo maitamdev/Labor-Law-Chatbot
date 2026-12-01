@@ -27,12 +27,16 @@ class SmalltalkReply:
     suggestions: List[str] = field(default_factory=list)
 
 
-def fold_vietnamese(text: str) -> str:
-    """Lowercase, strip diacritics (đ -> d), drop punctuation, collapse spaces."""
+def fold_accents(text: str) -> str:
+    """Preserve numbers, decimal separators and clock notation when matching facts."""
     t = unicodedata.normalize("NFD", (text or "").lower())
     t = "".join(ch for ch in t if unicodedata.category(ch) != "Mn")
-    t = t.replace("đ", "d")
-    t = re.sub(r"[^a-z0-9\s]", " ", t)
+    return t.replace("đ", "d")
+
+
+def fold_vietnamese(text: str) -> str:
+    """Lowercase, strip diacritics (đ -> d), drop punctuation, collapse spaces."""
+    t = re.sub(r"[^a-z0-9\s]", " ", fold_accents(text))
     return re.sub(r"\s+", " ", t).strip()
 
 

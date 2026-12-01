@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Optional
 
 import streamlit as st
 
-from ui.components.citation_card import render_citation_card
+from ui.components.citation_card import render_citation_card, visible_citations
 from ui.components.clarification import render_clarification_chips
 from ui.utils.branding import get_logo_base64
 
@@ -79,7 +79,7 @@ def render_assistant_message(
     msg_id = msg.get("id", "msg")
     data = msg.get("structured_data", {})
 
-    citations = data.get("citations", [])
+    citations = visible_citations(data)
     needs_clarification = data.get("needs_clarification", False)
     followups = data.get("suggested_followups", [])
     evidence_coverage = data.get("evidence_coverage", {}) or {}
@@ -110,7 +110,7 @@ def render_assistant_message(
 
         total_issues = int(evidence_coverage.get("total_issue_count") or 0)
         complete_issues = int(evidence_coverage.get("complete_issue_count") or 0)
-        if total_issues > 1:
+        if total_issues > 1 and not data.get("abstain") and not needs_clarification:
             if unresolved_issue_ids:
                 st.warning(
                     f"Kiểm tra căn cứ: {complete_issues}/{total_issues} vấn đề đủ căn cứ. "
@@ -120,7 +120,7 @@ def render_assistant_message(
                 st.caption(f"Đã kiểm tra độc lập căn cứ cho {complete_issues}/{total_issues} vấn đề pháp lý.")
 
         # Render deduplicated statutory citations if present
-        if citations and not needs_clarification:
+        if citations:
             st.markdown("**Căn cứ pháp lý:**")
             seen_cids = set()
             unique_citations = []

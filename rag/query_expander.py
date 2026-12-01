@@ -7,6 +7,9 @@ to eliminate RETRIEVAL_MISS without modifying user-facing legal conclusions.
 import unicodedata
 from typing import List, Tuple
 
+from rag.benefit_evidence import benefit_request, named_benefits
+from rag.conversational import fold_vietnamese
+
 
 class QueryExpander:
     """Expands natural language legal queries with statutory terminology for retrieval."""
@@ -92,8 +95,8 @@ class QueryExpander:
          "trách nhiệm của người sử dụng lao động khi chấm dứt hợp đồng lao động hoàn thành thủ tục xác nhận thời gian đóng bảo hiểm xã hội bảo hiểm thất nghiệp trả lại sổ bảo hiểm xã hội cùng giấy tờ khác Điều 48 Bộ luật Lao động"),
 
         # Unemployment Insurance: Illegal termination
-        (["tự ý nghỉ việc không báo trước", "đơn phương chấm dứt trái luật có được lấy bảo hiểm thất nghiệp", "đơn phương chấm dứt trái luật có được", "nghỉ việc trái luật bảo hiểm thất nghiệp"],
-         "điều kiện hưởng trợ cấp thất nghiệp không áp dụng đối với người lao động đơn phương chấm dứt hợp đồng lao động trái pháp luật Điều 85 Luật Việc làm"),
+        (["đơn phương chấm dứt trái luật có được lấy bảo hiểm thất nghiệp", "nghỉ việc trái luật bảo hiểm thất nghiệp"],
+         "điều kiện hưởng trợ cấp thất nghiệp chấm dứt hợp đồng lao động đúng pháp luật Luật Việc làm"),
 
         # Article 6k2c, 60, 61, 62, 40k3: Vocational Training & Training Costs
         (["đào tạo nâng cao trình độ", "đào tạo lại", "duy trì, chuyển đổi nghề nghiệp", "kỹ năng nghề", "kế hoạch hằng năm và dành kinh phí cho việc đào tạo", "trách nhiệm đào tạo của người sử dụng lao động", "duy trì chuyển đổi nghề nghiệp", "kế hoạch đào tạo nghề"],
@@ -105,39 +108,44 @@ class QueryExpander:
         # Wave 2: Social Insurance (58/VBHN-VPQH & Implementing Decrees)
         # =========================================================================
         (["nghỉ ốm 10 ngày", "ốm đau 10 ngày", "nghỉ ốm được bao nhiêu"],
-         "mức hưởng chế độ ốm đau 75% mức tiền lương đóng BHXH tháng liền kề chia cho 24 ngày Điều 28"),
+         "thời gian hưởng chế độ ốm đau mức hưởng trợ cấp ốm đau tiền lương làm căn cứ đóng bảo hiểm xã hội"),
         (["nghỉ việc do ốm đau nửa tháng", "nghỉ ốm nửa tháng"],
-         "nghỉ việc hưởng trợ cấp ốm đau từ 14 ngày làm việc trở lên trong tháng không phải đóng BHXH Điều 28"),
+         "nghỉ việc hưởng chế độ ốm đau số ngày làm việc trong tháng trách nhiệm đóng bảo hiểm xã hội"),
         (["đóng bhxh 7 tháng rồi nghỉ sinh", "đóng bhxh 7 tháng", "nghỉ sinh có được thai sản không"],
-         "điều kiện hưởng chế độ thai sản đóng BHXH từ đủ 06 tháng trở lên trong thời gian 12 tháng trước khi sinh con Điều 31"),
+         "điều kiện hưởng chế độ thai sản thời gian đóng bảo hiểm xã hội trước khi sinh con"),
         (["nghỉ sinh con 6 tháng", "lương bình quân 6 tháng đóng bhxh", "nhận tổng bao nhiêu tiền thai sản"],
-         "mức hưởng chế độ thai sản 100% mức bình quân tiền lương 6 tháng và trợ cấp một lần 2 lần mức tham chiếu Điều 38 Điều 39"),
+         "trợ cấp thai sản một tháng mức bình quân tiền lương làm căn cứ đóng bảo hiểm xã hội trợ cấp một lần khi sinh con"),
         (["đóng bhxh 18 năm có được rút một lần", "đóng bhxh 18 năm"],
-         "bảo hiểm xã hội một lần sau 12 tháng không tiếp tục đóng BHXH và chưa đủ 20 năm đóng Điều 60"),
+         "điều kiện hưởng bảo hiểm xã hội một lần thời gian tham gia thời điểm chấm dứt đóng"),
         (["3 năm đóng trước 2014 và 7 năm đóng từ năm 2014", "rút bhxh một lần được bao nhiêu"],
-         "mức hưởng bảo hiểm xã hội một lần 1.5 tháng mức bình quân trước 2014 và 2.0 tháng từ 2014 Điều 60"),
+         "mức hưởng bảo hiểm xã hội một lần thời gian đóng trước năm 2014 và từ năm 2014"),
         (["vừa có thời gian đóng bhxh bắt buộc vừa có thời gian đóng bhxh tự nguyện", "bắt buộc vừa tự nguyện"],
-         "thời gian đóng BHXH bắt buộc và tự nguyện được cộng dồn Điều 74 Điều 6 Nghị định 159/2025"),
+         "người vừa có thời gian đóng bảo hiểm xã hội bắt buộc vừa có thời gian đóng bảo hiểm xã hội tự nguyện"),
         (["trợ cấp mai táng", "mai táng phí"],
-         "trợ cấp mai táng bằng 10 lần mức tham chiếu Điều 66"),
+         "đối tượng được hưởng mức trợ cấp mai táng mức tham chiếu tại tháng chết"),
         (["trợ cấp tuất hàng tháng", "tuất hằng tháng"],
-         "mức trợ cấp tuất hằng tháng đối với mỗi thân nhân bằng 50% mức tham chiếu Điều 67 Điều 69"),
+         "đối tượng điều kiện hưởng mức trợ cấp tuất hằng tháng đối với mỗi thân nhân"),
+        (["tuất một lần", "tuất 1 lần"],
+         "trợ cấp tuất một lần cho thân nhân người tham gia bảo hiểm xã hội"),
         (["trợ cấp hưu trí xã hội", "hưu trí xã hội"],
-         "trợ cấp hưu trí xã hội từ đủ 75 tuổi trở lên Nghị định 176/2025"),
+         "đối tượng điều kiện hưởng trợ cấp hưu trí xã hội"),
 
-        # Collective labor relations (BLLĐ 2019 Điều 65–75, 197–206)
-        (["thương lượng tập thể", "thỏa ước lao động tập thể", "quy chế thương lượng", "đại diện thương lượng"],
-         "thương lượng tập thể thỏa ước lao động tập thể quy chế thương lượng tập thể Điều 65 Điều 66 Điều 67 Điều 68 Điều 69 Điều 70 Điều 71 Điều 72 Điều 73 Điều 74 Điều 75 Bộ luật Lao động"),
-        (["đình công", "tổ chức đình công", "quyết định đình công", "tiền lương thời gian đình công"],
-         "đình công tranh chấp lao động tập thể tiền lương thời gian đình công Điều 197 Điều 198 Điều 199 Điều 200 Điều 201 Điều 202 Điều 203 Điều 204 Điều 205 Điều 206 Bộ luật Lao động"),
-        (["hợp đồng lao động vô hiệu", "hđlđ vô hiệu", "vô hiệu toàn bộ", "vô hiệu một phần"],
-         "hợp đồng lao động vô hiệu toàn bộ một phần Điều 31 Bộ luật Lao động"),
+        # Use the requested act to nominate a legal phrase. A general mention
+        # of an agreement or a strike cannot identify a particular provision.
+        (["đoàn đàm phán tập thể", "đoàn thương lượng", "đại diện thương lượng"],
+         "đại diện tham gia thương lượng tập thể tại doanh nghiệp"),
+        (["thỏa ước tập thể", "thỏa ước công ty"],
+         "thỏa ước lao động tập thể"),
+        (["lương trong thời gian đình công", "tiền lương thời gian đình công", "tiền công khi đình công"],
+         "tiền lương và các quyền lợi hợp pháp khác của người lao động trong thời gian đình công"),
+        (["hợp đồng lao động vô hiệu", "hđlđ vô hiệu"],
+         "hợp đồng lao động vô hiệu toàn bộ vô hiệu từng phần thẩm quyền và xử lý hợp đồng lao động vô hiệu"),
         (["đơn phương chấm dứt hợp đồng", "đơn phương chấm dứt hđlđ", "chấm dứt hợp đồng lao động của người lao động"],
          "quyền đơn phương chấm dứt hợp đồng lao động của người lao động Điều 35 Điều 37 Bộ luật Lao động"),
         (["người sử dụng lao động đơn phương chấm dứt", "công ty đơn phương chấm dứt", "sa thải trái pháp luật"],
          "người sử dụng lao động đơn phương chấm dứt hợp đồng lao động Điều 36 thời hạn báo trước Điều 37 Bộ luật Lao động"),
-        (["lao động nước ngoài", "giấy phép lao động", "làm việc không có giấy phép lao động"],
-         "người lao động nước ngoài làm việc tại Việt Nam giấy phép lao động Điều 151 Điều 152 Điều 153 Bộ luật Lao động"),
+        (["giấy phép lao động", "work permit", "xin phép lao động cho người nước ngoài"],
+         "giấy phép lao động của người lao động nước ngoài làm việc tại Việt Nam"),
         (["chưa đến 15 tuổi", "dưới 15 tuổi", "sử dụng lao động dưới 15 tuổi"],
          "thời giờ làm việc người chưa thành niên dưới 15 tuổi không làm thêm giờ Điều 146 Bộ luật Lao động"),
         (["giúp việc gia đình", "lao động giúp việc gia đình", "người giúp việc gia đình"],
@@ -168,21 +176,34 @@ class QueryExpander:
          "bảo hiểm tai nạn lao động bệnh nghề nghiệp bắt buộc Văn bản hợp nhất 04/VBHN-BNV"),
     ]
 
-    def expand(self, query: str) -> str:
+    def expand(self, query: str, *, source_query: str | None = None) -> str:
         """Enriches the query text with matching statutory keywords for retrieval only."""
         if not query:
             return ""
 
-        norm_q = unicodedata.normalize("NFC", query).strip().lower()
+        indexed = unicodedata.normalize("NFC", query).strip().lower()
+        norm_q = unicodedata.normalize("NFC", source_query).strip().lower() if source_query is not None else indexed
+        if source_query is None:
+            # A prepared query can be passed back here by a fallback. Hints
+            # already added by this lexicon must never trigger unrelated hints.
+            for _, hint in self.STATUTORY_EXPANSIONS:
+                norm_q = norm_q.replace(" " + hint.lower(), " ")
         matched_expansions = []
 
         for trigger_phrases, expansion_text in self.STATUTORY_EXPANSIONS:
             for phrase in trigger_phrases:
                 if phrase in norm_q:
-                    if expansion_text not in matched_expansions:
+                    if expansion_text.lower() not in indexed and expansion_text not in matched_expansions:
                         matched_expansions.append(expansion_text)
                     break
 
         if matched_expansions:
-            return f"{query} {' '.join(matched_expansions)}"
+            # A fact about the deceased, or an alternative benefit mentioned in a
+            # condition, is not a request to boost that other benefit in BM25.
+            request = benefit_request(norm_q)
+            if request:
+                matched_expansions = [hint for hint in matched_expansions
+                                      if not (names := named_benefits(fold_vietnamese(hint))) or request.benefit in names]
+            if matched_expansions:
+                return f"{query} {' '.join(matched_expansions)}"
         return query
