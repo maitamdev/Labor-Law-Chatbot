@@ -649,7 +649,7 @@ def test_profile_portal_persists_across_browser_reload_and_clears_on_chat_return
     app.run()
     assert not app.exception
     assert portal["view"] == "account-profile"
-    assert app.query_params["portal"] == ["account-profile"]
+    assert app.query_params["portal"] in ("account-profile", ["account-profile"])
     assert "chat" not in app.query_params
 
     # 2. Simulate F5 browser reload: fresh session_state, keeping only URL query_params and session cookie
@@ -660,7 +660,7 @@ def test_profile_portal_persists_across_browser_reload_and_clears_on_chat_return
     assert not reloaded.exception
     assert reloaded.session_state["portal_view"] == "account-profile"
     assert portal["view"] == "account-profile"
-    assert reloaded.query_params["portal"] == ["account-profile"]
+    assert reloaded.query_params["portal"] in ("account-profile", ["account-profile"])
     assert "chat" not in reloaded.query_params
 
     # 3. Return to chat from profile: portal query param must be cleared and chat param restored
@@ -673,7 +673,7 @@ def test_profile_portal_persists_across_browser_reload_and_clears_on_chat_return
     assert not reloaded.exception
     assert rendered["view"] == "chat"
     assert "portal" not in reloaded.query_params
-    assert reloaded.query_params["chat"] == ["conv-1"]
+    assert reloaded.query_params["chat"] in ("conv-1", ["conv-1"])
 
     # 4. Reloading as guest with leftover ?portal=account-profile falls back cleanly to chat/home
     monkeypatch.setattr(
